@@ -1,0 +1,36 @@
+{
+  "defaultProfile": "ivan",
+  "workspaceExportDirectory": "C:/replace/with/an/existing/bridge-exports",
+  "codexProfiles": {
+    "sonya": { "enabled": true, "readProjects": ["fableshot", "demo"], "editProjects": ["demo"] },
+    "ivan": { "enabled": false, "readProjects": ["fableshot", "demo"], "editProjects": ["demo"] }
+  },
+  "projects": [
+    {
+      "id": "demo",
+      "label": "Тестовый проект",
+      "root": "C:/replace/with/your/demo",
+      "files": ["README.md", "src/main.ts", "test/main.test.ts"],
+      "allowTasks": true,
+      "directEngineering": {
+        "allowCreate": false,
+        "allowDelete": false,
+        "localChecks": [{ "id": "unit-tests", "instructions": "Review the snapshot, then run the project test command in your owner-managed isolation environment." }]
+      }
+    },
+    {
+      "id": "fableshot",
+      "label": "FableShot",
+      "root": "C:/replace/with/your/FableShot",
+      "files": [
+        "AGENTS.md", "README.md", "PRODUCT_ROADMAP.md", "docs/README.md", "docs/work-queue.md",
+        "docs/product.md", "docs/decisions.md", "web/README.md", "web/package.json"
+      ],
+      "readRoots": ["docs/design", "docs/architecture", "web/src", "web/tests", "web/e2e"],
+      "workflow": { "branch": "main" },
+      "buildArtifacts": ["web/dist/index.html", "artifacts/FableShot-debug.apk"],
+      "sessions": [],
+      "allowTasks": false
+    }
+  ]
+}

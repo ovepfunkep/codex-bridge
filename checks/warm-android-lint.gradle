@@ -1,0 +1,38 @@
+import org.gradle.api.attributes.Usage
+import org.gradle.api.attributes.java.TargetJvmEnvironment
+
+repositories {
+    google()
+    mavenCentral()
+}
+
+configurations {
+    lintDependencies {
+        canBeConsumed = false
+        attributes {
+            attribute(Usage.USAGE_ATTRIBUTE, objects.named(Usage, Usage.JAVA_RUNTIME))
+            attribute(TargetJvmEnvironment.TARGET_JVM_ENVIRONMENT_ATTRIBUTE,
+                objects.named(TargetJvmEnvironment, TargetJvmEnvironment.STANDARD_JVM))
+        }
+    }
+    lintTooling {
+        canBeConsumed = false
+        attributes {
+            attribute(Usage.USAGE_ATTRIBUTE, objects.named(Usage, Usage.JAVA_RUNTIME))
+            attribute(TargetJvmEnvironment.TARGET_JVM_ENVIRONMENT_ATTRIBUTE,
+                objects.named(TargetJvmEnvironment, TargetJvmEnvironment.STANDARD_JVM))
+        }
+    }
+}
+
+dependencies {
+    lintDependencies 'androidx.datastore:datastore-preferences-jvm:1.1.7'
+    lintTooling 'com.android.tools.lint:lint-gradle:32.1.1'
+}
+
+tasks.register('cacheLintDependencies') {
+    doLast {
+        configurations.lintDependencies.files.each { it.length() }
+        configurations.lintTooling.files.each { it.length() }
+    }
+}

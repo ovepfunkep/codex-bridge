@@ -1,0 +1,18 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "codex-bridge",
+  "version": "1.7.0-rc.22",
+  "description": "Локальный мост для разработки из ChatGPT с разрешённым контекстом, сессиями Codex и согласованным ревью.",
+  "extensions": {
+    "com.openai": {
+      "requires_local_executor": true,
+      "interface": {
+        "displayName": "Codex Bridge",
+        "shortDescription": "Читает разрешённые файлы и ведёт согласованные задачи Codex",
+        "category": "Productivity",
+        "capabilities": ["Read", "Write"]
+      }
+    }
+  }
+}
+

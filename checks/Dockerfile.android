@@ -1,0 +1,41 @@
+FROM node:24.22.3-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS node_toolchain
+FROM eclipse-temurin:17-jdk-jammy@sha256:8fa8154a51eb54bcc7d2579576ed1003beeb81e1efd6b9b2e2bee92d3e42ece3 AS jdk17
+FROM eclipse-temurin:21-jdk-jammy@sha256:d8f38a1b0dd10ea48bfdd161614157d29ef6154ca86371446dcd54cadcda8faf
+
+USER root
+COPY --from=node_toolchain /usr/local/ /usr/local/
+COPY --from=jdk17 /opt/java/openjdk/ /opt/jdk17/
+RUN groupadd --gid 10001 bridge && useradd --uid 10001 --gid 10001 --home-dir /work/home --no-create-home --shell /bin/sh bridge && \
+    ln -s /opt/java/openjdk /opt/jdk21 && mkdir -p /work /opt/gradle /opt/android/sdk/platforms /opt/android/sdk/build-tools /opt/android/aapt2 /opt/bridge/web /opt/bridge/gradle && chown 10001:10001 /work
+RUN --mount=type=bind,source=archives,target=/archives,ro \
+    cd /archives && sha256sum -c SHA256SUMS && \
+    cd /opt/gradle && jar xf /archives/gradle-8.14.3-bin.zip && jar xf /archives/gradle-9.3.1-bin.zip && chmod +x gradle-*/bin/gradle && \
+    cd /opt/android/sdk/platforms && jar xf /archives/platform-36_r02.zip && \
+    cd /opt/android/sdk/build-tools && jar xf /archives/build-tools_r35_linux.zip && mv android-15 35.0.0 && \
+    jar xf /archives/build-tools_r36_linux.zip && mv android-16 36.0.0 && \
+    find 35.0.0 36.0.0 -maxdepth 1 -type f -exec chmod a+x {} + && \
+    for version in 8.13.0-13719691 9.1.1-14792394; do \
+      mkdir /opt/android/aapt2/"$version" && cd /opt/android/aapt2/"$version" && \
+      jar xf /archives/aapt2-"$version"-linux.jar aapt2 && chmod a+x aapt2 && ./aapt2 version || exit 1; \
+    done && /opt/android/sdk/build-tools/36.0.0/aapt version && /opt/jdk17/bin/java -version && /opt/jdk21/bin/java -version
+WORKDIR /opt/bridge/web
+COPY package.json package-lock.json ./
+RUN npm ci --ignore-scripts --no-audit --no-fund && \
+    sha256sum package-lock.json | cut -d ' ' -f 1 > /opt/bridge/web-package-lock.sha256 && mv node_modules /opt/bridge/node_modules
+COPY offline-gradle/modules-2/ /opt/bridge/gradle/modules-2/
+ARG WARM_FABLESHOT_LINT=0
+RUN --mount=type=bind,source=warm-android-lint.gradle,target=/warm-android-lint.gradle,ro \
+    if [ "$WARM_FABLESHOT_LINT" = 1 ]; then \
+      mkdir -p /tmp/bridge-lint/project /tmp/bridge-lint/gradle/caches && \
+      cp -a /opt/bridge/gradle/modules-2 /tmp/bridge-lint/gradle/caches/ && \
+      cp /warm-android-lint.gradle /tmp/bridge-lint/project/build.gradle && \
+      printf "rootProject.name = 'bridge-lint-dependencies'\n" > /tmp/bridge-lint/project/settings.gradle && \
+      JAVA_HOME=/opt/jdk17 GRADLE_USER_HOME=/tmp/bridge-lint/gradle /opt/gradle/gradle-9.3.1/bin/gradle \
+        -p /tmp/bridge-lint/project --no-daemon --console=plain cacheLintDependencies && \
+      find /tmp/bridge-lint/gradle/caches/modules-2 -type f \( -name '*.lock' -o -name gc.properties \) -delete && \
+      cp -a /tmp/bridge-lint/gradle/caches/modules-2/. /opt/bridge/gradle/modules-2/ && rm -rf /tmp/bridge-lint; \
+    fi
+COPY --chmod=0444 run-android-check.mjs /opt/bridge/run-android-check.mjs
+LABEL org.codex-bridge.android="1"
+USER 10001:10001
+WORKDIR /work

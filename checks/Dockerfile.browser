@@ -1,0 +1,26 @@
+FROM node:24.22.3-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS node_toolchain
+FROM mcr.microsoft.com/azure-powershell:16.5.0-ubuntu-24.04@sha256:84744047a1edf1e5a9ac4b49f39f92e53fc99f1ce9b5b1f450fe766eed51302f AS powershell_toolchain
+FROM mcr.microsoft.com/playwright:v1.65.0-noble@sha256:9beb546099e11f52d62e505537914870e01a67e0e6b00ae41da4775324e73dbe
+
+USER root
+COPY --from=node_toolchain /usr/local/ /usr/local/
+COPY --from=powershell_toolchain /usr/share/powershell/ /usr/share/powershell/
+COPY --from=powershell_toolchain /usr/share/dotnet/ /usr/share/dotnet/
+ENV DOTNET_ROOT=/usr/share/dotnet
+RUN ln -sfn /usr/share/powershell/pwsh /usr/bin/pwsh \
+    && mkdir -p /work /home/bridge /opt/bridge/install \
+    && chown 10001:10001 /work /home/bridge \
+    && node --version && pwsh -NoLogo -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion'
+
+WORKDIR /opt/bridge/install
+COPY package.json package-lock.json ./
+RUN npm ci --ignore-scripts --no-audit --no-fund \
+    && node -e 'if (require("@playwright/test/package.json").version !== "1.65.0") process.exit(1)' \
+    && sha256sum package-lock.json | cut -d ' ' -f 1 > /opt/bridge/web-package-lock.sha256 \
+    && mv node_modules /opt/bridge/node_modules
+COPY Invoke-BridgeCheck.ps1 browser-preview.mjs run-browser-preview.mjs /opt/bridge/
+RUN chmod 0444 /opt/bridge/Invoke-BridgeCheck.ps1 /opt/bridge/browser-preview.mjs /opt/bridge/run-browser-preview.mjs
+
+ENV HOME=/home/bridge FABLE_BROWSER=chromium
+USER 10001:10001
+WORKDIR /work

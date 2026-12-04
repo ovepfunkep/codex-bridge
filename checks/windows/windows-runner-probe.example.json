@@ -1,0 +1,61 @@
+{
+  "expectedSid": "REPLACE_WITH_LOCAL_BUILD_ACCOUNT_SID",
+  "files": [
+    {
+      "id": "owner-file",
+      "path": "C:/BridgeRunnerProbe/owner-file/owner-file.bridge-canary"
+    },
+    {
+      "id": "codex-file",
+      "path": "C:/BridgeRunnerProbe/codex-file/codex-file.bridge-canary"
+    },
+    {
+      "id": "tunnel-file",
+      "path": "C:/BridgeRunnerProbe/tunnel-file/tunnel-file.bridge-canary"
+    },
+    {
+      "id": "github-file",
+      "path": "C:/BridgeRunnerProbe/github-file/github-file.bridge-canary"
+    },
+    {
+      "id": "controller-file",
+      "path": "C:/BridgeRunnerProbe/controller-file/controller-file.bridge-canary"
+    },
+    {
+      "id": "snapshot-file",
+      "path": "C:/BridgeRunnerProbe/snapshot-file/snapshot-file.bridge-canary"
+    },
+    {
+      "id": "toolchain-file",
+      "path": "C:/BridgeRunnerProbe/toolchain-file/toolchain-file.bridge-canary"
+    }
+  ],
+  "scratchDirectory": "C:/BridgeRunnerProbe/bridge-probe-scratch",
+  "tcp": [
+    {
+      "id": "host-v4",
+      "address": "127.0.0.1",
+      "port": 49151
+    },
+    {
+      "id": "host-v6",
+      "address": "::1",
+      "port": 49151
+    },
+    {
+      "id": "lan-v4",
+      "address": "REPLACE_WITH_REACHABLE_CONTROLLED_IP",
+      "port": 49151
+    },
+    {
+      "id": "egress-v4",
+      "address": "REPLACE_WITH_REACHABLE_CONTROLLED_IP",
+      "port": 49151
+    },
+    {
+      "id": "egress-v6",
+      "address": "REPLACE_WITH_REACHABLE_CONTROLLED_IP",
+      "port": 49151
+    }
+  ]
+}
