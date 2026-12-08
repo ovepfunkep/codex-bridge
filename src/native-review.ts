@@ -1,3 +1,4 @@
+import { AccountIdentityError, verifyServerAccount } from "./account.js";
 import { z } from "zod";
 import { AppServer } from "./app-server.js";
 import type { Outcome, TokenCounts } from "./codex.js";
@@ -20,7 +21,7 @@ const usage = z.object({
 
 export async function nativeReview(cwd: string, profile: CodexProfile, options: {
   git: string; model?: string; reasoningEffort?: string; signal: AbortSignal; cancelled: () => boolean;
-  progress: (type: string, sessionId?: string) => void;
+  progress: (type: string, sessionId?: string, message?: string) => void;
 }): Promise<Outcome> {
   const { signal, cancelled, progress } = options;
   const outcome: Outcome = { state: "failed", error: "CODEX_REVIEW_DID_NOT_COMPLETE", truncated: false, exitCode: null };
@@ -38,6 +39,7 @@ export async function nativeReview(cwd: string, profile: CodexProfile, options: 
   signal.addEventListener("abort", wake, { once: true });
   try {
     await server.initialize();
+    outcome.accountIdentity = await verifyServerAccount(server, profile);
     const opened = thread.parse(await server.request("thread/start", {
       cwd, runtimeWorkspaceRoots: [cwd], permissions: "bridge", approvalPolicy: "never",
       model: options.model, ephemeral: false,
@@ -51,9 +53,11 @@ export async function nativeReview(cwd: string, profile: CodexProfile, options: 
       const event = z.object({ threadId: z.string(), turnId: z.string().optional(), turn: z.unknown().optional(),
         item: z.unknown().optional(), tokenUsage: z.unknown().optional() }).safeParse(raw);
       if (!event.success || event.data.threadId !== sessionId || (turnId && event.data.turnId && event.data.turnId !== turnId)) return;
+      if (method === "item/started" || method === "item/updated") progress(method, sessionId);
       if (method === "item/completed") {
         const item = z.object({ type: z.literal("exitedReviewMode"), review: z.string() }).safeParse(event.data.item);
         if (item.success) reviewText = item.data.review;
+        progress(method, sessionId, item.success ? redact(item.data.review).slice(0, 2048) : undefined);
       }
       if (method === "thread/tokenUsage/updated") {
         const read = z.object({ total: usage, last: usage }).safeParse(event.data.tokenUsage);
@@ -87,6 +91,10 @@ export async function nativeReview(cwd: string, profile: CodexProfile, options: 
     }
     outcome.usage = lastUsage;
   } catch (error) {
+    if (error instanceof AccountIdentityError) {
+      outcome.accountIdentity = error.identity;
+      outcome.error = "CODEX_" + error.identity.identityStatus.toUpperCase();
+    }
     if (error instanceof BridgeError && !signal.aborted) outcome.errorDetail = error.message;
   } finally {
     signal.removeEventListener("abort", wake);

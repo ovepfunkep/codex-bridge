@@ -1,9 +1,9 @@
 import { mkdir } from "node:fs/promises";
 import { z } from "zod";
-import { readAccount } from "./account.js";
+import { accountIdentity, AccountIdentityError, inspectAccount, readAccount, requireAccount } from "./account.js";
 import { withAppServer, type AppServer } from "./app-server.js";
 import { BridgeError, configuration, modelName, reasoningEffort, redact, stateRoot, type ProfileId } from "./projects.js";
-import { profileStatus, requireProfile, type CodexProfile } from "./profiles.js";
+import { requireProfile, type CodexProfile } from "./profiles.js";
 
 export type Choices = { model?: string; reasoningEffort?: string };
 type Source = "request" | "session" | "profile" | "owner_config" | "codex_catalog_default" | "codex_noninteractive_default";
@@ -26,12 +26,13 @@ async function observe<T>(profile: CodexProfile, command: (app: AppServer) => Pr
 }
 
 async function catalogue(profile: CodexProfile, refresh = false) {
-  const auth = await profileStatus(profile);
-  if (!auth.authenticated) throw new BridgeError("Codex profile has no verified login for this operation.");
-  const key = profile.id + "\0" + profile.home;
+  const auth = requireAccount(await inspectAccount(profile));
+  const key = profile.id + "\0" + profile.home + "\0" + auth.accountFingerprint;
   const cached = cache.get(key);
   if (!refresh && cached && Date.now() - cached.at < 60_000) return { ...cached, bridgeCache: true };
   const result = await observe(profile, async (app) => {
+    const observed = requireAccount(accountIdentity(profile, await readAccount(app)));
+    if (observed.actualAccountFingerprint !== auth.actualAccountFingerprint) throw new BridgeError("Codex account changed before model discovery.");
     let cursor: string | undefined;
     const models: Model[] = [];
     for (let i = 0; i < 4; i++) {
@@ -127,17 +128,18 @@ const rateSnapshot = z.object({
 
 export async function accountLimits(id?: ProfileId) {
   const profile = await requireProfile(id);
-  let identity: Awaited<ReturnType<typeof readAccount>> | undefined;
+  let identity = accountIdentity(profile);
   try {
     const result = await observe(profile, async (app) => {
       const before = await readAccount(app);
-      if (before.authType !== "chatgpt") throw new BridgeError("This profile does not have a ChatGPT login.");
+      identity = accountIdentity(profile, before);
+      if (identity.identityStatus === "account_mismatch" || !identity.accountFingerprint) requireAccount(identity);
       const snapshot = await app.request("account/rateLimits/read", {});
       const after = await readAccount(app);
       if (before.authType !== after.authType || before.accountFingerprint !== after.accountFingerprint) {
         throw new BridgeError("The Codex account changed while reading limits.");
       }
-      identity = after;
+      identity = accountIdentity(profile, after);
       return z.object({
         ordinaryUsageAllowed: z.boolean().nullish(), rateLimits: rateSnapshot.nullish(),
         rateLimitsByLimitId: z.record(z.string(), rateSnapshot).nullish(),
@@ -147,11 +149,12 @@ export async function accountLimits(id?: ProfileId) {
     if (!buckets.length && result.rateLimits) buckets.push(result.rateLimits);
     const ordinaryUsageAllowed = result.ordinaryUsageAllowed ?? null;
     if (!buckets.some((bucket) => bucket.primary || bucket.secondary || bucket.rateLimitReachedType) && ordinaryUsageAllowed === null) {
-      return { profileId: profile.id, ...identity, status: "unavailable" as const, reason: "No account limit fields were reported." };
+      return { ...identity, status: "unavailable" as const, reason: "No account limit fields were reported." };
     }
-    return { profileId: profile.id, ...identity, status: "reported" as const, source: "codex_app_server_account_rate_limits", bridgeCache: false,
+    return { ...identity, status: "reported" as const, source: "codex_app_server_account_rate_limits", bridgeCache: false,
       observedAt: new Date().toISOString(), ordinaryUsageAllowed, buckets: buckets.slice(0, 20) };
-  } catch {
-    return { profileId: profile.id, ...identity, status: "unavailable" as const, reason: "The account or Codex App Server did not provide limits." };
+  } catch (error) {
+    if (!(error instanceof AccountIdentityError) && !identity.accountFingerprint) identity = await inspectAccount(profile);
+    return { ...identity, status: "unavailable" as const, reason: error instanceof AccountIdentityError ? error.message : "The account or Codex App Server did not provide limits." };
   }
 }

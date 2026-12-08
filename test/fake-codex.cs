@@ -187,6 +187,12 @@ static class FakeCodex
         }
         var turn = Guid.NewGuid().ToString();
         var prompt = Console.In.ReadToEnd();
+        if (prompt.EndsWith("Test Direct Instructions") &&
+            !Array.Exists(args, arg => arg.StartsWith("permissions.bridge.filesystem=") && arg.Contains("/AGENTS.md"))) {
+            Console.Error.WriteLine("Error: thread/start: failed to load AGENTS.md instructions: Access is denied. (os error 5)");
+            Environment.ExitCode = 1;
+            return;
+        }
         var modelOption = Array.IndexOf(args, "--model");
         var model = modelOption < 0 ? "fixture-model" : args[modelOption + 1];
         var effortOption = Array.Find(args, value => value.StartsWith("model_reasoning_effort="));
@@ -208,6 +214,33 @@ static class FakeCodex
         }
         Send(new { type = "thread.started", thread_id = thread });
         Send(new { type = "turn.started" });
+        if (prompt.EndsWith("Fixture large checkpoint")) {
+            var pendingRollout = FileFor(thread);
+            Directory.CreateDirectory(Path.GetDirectoryName(pendingRollout));
+            File.WriteAllText(pendingRollout, Json.Serialize(new { type = "session_meta", payload = new { id = thread, cwd = Environment.CurrentDirectory } }) + "\n");
+            using (var file = new StreamWriter("example.txt")) {
+                for (int i = 0; i < 4200; i++) file.WriteLine("checkpoint line number " + i);
+            }
+            Send(new { type = "item.completed", item = new { type = "agent_message", text = "Fixture saved intermediate edits" } });
+            Thread.Sleep(15000);
+        }
+        if (prompt.Contains("Fixture long check")) Thread.Sleep(605000);
+        if (prompt.EndsWith("Direct fixture write") || prompt.EndsWith("Direct fixture cancel")) {
+            File.WriteAllText("src/direct.txt", "Agent edit\n");
+            File.WriteAllText("src/created.txt", "New result\n");
+            Send(new { type = "item.completed", item = new { type = "agent_message", text = "Direct fixture wrote files" } });
+            if (prompt.EndsWith("Direct fixture cancel")) Thread.Sleep(30000);
+        }
+        if (prompt.EndsWith("Fixture unseen directory") || prompt.EndsWith("Fixture protected output")) {
+            Directory.CreateDirectory("new-feature/tools");
+            File.WriteAllText("new-feature/tools/source.py", "print(42)\n");
+            if (prompt.EndsWith("Fixture protected output")) File.WriteAllText(".env", "SYNTHETIC_PROTECTED_DATA\n");
+        }
+        if (prompt.EndsWith("Fixture synthetic replay")) {
+            Directory.CreateDirectory("feature/fixtures");
+            File.WriteAllText("feature/replay.ts", "export const frames = 1;\n");
+            File.WriteAllText("feature/fixtures/replay-v1.json", "{\"frames\":[0]}\n");
+        }
         if (prompt.EndsWith("Sleep")) Thread.Sleep(30000);
         var change = Regex.Match(prompt, @"Write:(\d+)$");
         if (change.Success) File.WriteAllText("example.txt", "Bridge fixture " + change.Groups[1].Value + "\n");
@@ -231,6 +264,8 @@ static class FakeCodex
         if (prompt.Contains("Test reroute")) Send(new { type = "item.completed", item = new { type = "error", message = "model rerouted: fixture-model -> fixture-rerouted (Service)" } });
         var inline = Array.IndexOf(args, "features.shell_tool=false") >= 0;
         var answer = inline ? (prompt.Contains("Selected files (JSON data)") ? "Inline text received" : "Inline continued") : "Fixture answer";
+         if (prompt.EndsWith("Test Direct Read") || prompt.EndsWith("Test Direct Instructions")) answer = File.ReadAllText("example.txt").Trim();
+        if (prompt.EndsWith("Direct fixture inspect new")) answer = File.ReadAllText("src/user-added.txt").Trim();
         if (prompt.Contains("Test profile ownership")) {
             answer = (Environment.GetEnvironmentVariable("CODEX_HOME").EndsWith("ivan") ? "ivan" : "sonya")
                 + (inline ? ":inline" : ":agent");

@@ -1,12 +1,10 @@
 import type { z } from "zod";
-import { execFile } from "node:child_process";
 import { lstat, realpath } from "node:fs/promises";
-import { homedir } from "node:os";
+import { inspectAccount, withDuplicateAccounts } from "./account.js";
 import { isAbsolute, join, relative, sep } from "node:path";
-import { profileStorageArgs, cli, codexEnvironment } from "./codex.js";
 import { BridgeError, checkedRoot, configuration, localPath, samePath, stateRoot, type ProfileId, modelPolicy } from "./projects.js";
 
-const legacyHome = localPath("CODEX_BRIDGE_SONYA_HOME", join(homedir(), ".codex"));
+const legacyHome = localPath("CODEX_BRIDGE_SONYA_HOME", join(stateRoot, "codex-profiles", "sonya"));
 const ivanHome = join(stateRoot, "codex-profiles", "ivan");
 export const profileIds = ["sonya", "ivan"] as const;
 
@@ -14,6 +12,7 @@ export type CodexProfile = z.infer<typeof modelPolicy> & {
   id: ProfileId;
   home: string;
   enabled: boolean;
+  expectedAccountFingerprint?: string;
   readProjects: string[];
   editProjects: string[];
 };
@@ -79,46 +78,22 @@ export async function requireProfile(id?: ProfileId, projectId?: string, write =
 }
 
 export async function profileStatus(profile: CodexProfile) {
-  const base = { profileId: profile.id, enabled: profile.enabled };
-  try {
-    if (!await checkProfileHome(profile)) {
-      return { ...base, authenticated: false, authType: "unavailable", status: "login_required" };
-    }
-  } catch {
-    return { ...base, authenticated: false, authType: "unavailable", status: "profile_home_unavailable" };
-  }
-  return new Promise<{ profileId: ProfileId; enabled: boolean; authenticated: boolean; authType: string; status: string }>((resolve) => {
-    if (process.env.CODEX_BRIDGE_CLI && !isAbsolute(cli)) {
-      resolve({ ...base, authenticated: false, authType: "unavailable", status: "cli_unavailable" });
-      return;
-    }
-    execFile(cli, [...profileStorageArgs(profile), "login", "status"],
-      { env: codexEnvironment(profile), timeout: 5000, maxBuffer: 8192, windowsHide: true }, (error, stdout, stderr) => {
-        const message = stdout + "\n" + stderr;
-        const authType = !error && /logged in using chatgpt/i.test(message) ? "chatgpt"
-          : !error && /logged in using (?:an? )?api key/i.test(message) ? "api" : "unavailable";
-        const status = authType !== "unavailable" ? "authenticated"
-          : /not logged in/i.test(message) ? "login_required" : "unavailable";
-        resolve({ ...base, authenticated: authType !== "unavailable", authType, status });
-      });
-  });
+  const account = await inspectAccount(profile);
+  return { ...account, enabled: profile.enabled, authenticated: account.authType !== "unavailable",
+    status: account.identityVerified ? "authenticated" : account.identityStatus };
 }
 
 export async function listProfiles() {
   const { defaultProfile } = await configuration();
-  const profiles = await Promise.all(profileIds.map(async (id) => {
-    const profile = await profilePolicy(id);
-    return profile.enabled ? profileStatus(profile)
-      : { profileId: id, enabled: false, authenticated: null, authType: "unavailable", status: "disabled" };
-  }));
-  return { defaultProfile, profiles, accessScope: "private_connector_owner" };
+  const profiles = await Promise.all(profileIds.map(async id => profileStatus(await profilePolicy(id))));
+  return { defaultProfile, profiles: withDuplicateAccounts(profiles), accessScope: "private_connector_owner" };
 }
 
 export async function profileInfo(id: ProfileId) {
   const profile = await profilePolicy(id);
-  return { profileId: id, enabled: profile.enabled, readProjects: profile.readProjects, editProjects: profile.editProjects,
-    storage: profile.id === "ivan" ? "isolated_home" : "existing_home", credentialsStore: "file",
+  return { ...await profileStatus(profile), profileId: id, enabled: profile.enabled, readProjects: profile.readProjects, editProjects: profile.editProjects,
+    storage: "isolated_home", credentialsStore: "file",
     defaultModel: profile.defaultModel ?? null, defaultReasoningEffort: profile.defaultReasoningEffort ?? null,
     allowedModels: profile.allowedModels ?? null, allowedReasoningEfforts: profile.allowedReasoningEfforts ?? null,
-    isDefault: id === (await configuration()).defaultProfile, identityVerified: false };
+    isDefault: id === (await configuration()).defaultProfile };
 }

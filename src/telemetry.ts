@@ -2,6 +2,7 @@ import { constants } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
+import { verifyServerAccount } from "./account.js";
 import { withAppServer } from "./app-server.js";
 import { difference, tokenCounts, type TokenCounts } from "./codex.js";
 import type { CodexProfile } from "./profiles.js";
@@ -12,9 +13,11 @@ const timestamp = z.string().datetime({ offset: true });
 
 async function readRollout(profile: CodexProfile, sessionId: string, cwd: string, limit: number, tail: boolean) {
   // Bind the fallback to a verified app-server thread and its expected profile and project directory.
-  const metadata = await withAppServer(cwd, profile, async (app) =>
-    z.object({ thread: z.object({ id: taskId, cwd: z.string(), path: z.string().nullable() }) })
-      .parse(await app.request("thread/read", { threadId: sessionId, includeTurns: false })).thread);
+  const metadata = await withAppServer(cwd, profile, async app => {
+    await verifyServerAccount(app, profile);
+    return z.object({ thread: z.object({ id: taskId, cwd: z.string(), path: z.string().nullable() }) })
+      .parse(await app.request("thread/read", { threadId: sessionId, includeTurns: false })).thread;
+  });
   if (metadata.id !== sessionId || !samePath(metadata.cwd, cwd) || !metadata.path || !isAbsolute(metadata.path)
     || !basename(metadata.path).toLowerCase().endsWith("-" + sessionId.toLowerCase() + ".jsonl")) return null;
   // Resume can return Windows' extended-length spelling for the same drive path.

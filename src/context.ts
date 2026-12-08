@@ -5,7 +5,7 @@ import { structuralCommitReceipts } from "./structural-operations.js";
 import { gitCommand } from "./git-workflow.js";
 import { lstat, opendir } from "node:fs/promises";
 import { join } from "node:path";
-import { allowsFile, BridgeError, checkedDirectory, gitExecutable, pickProject, readText, redact, safePath,
+import { allowsFile, BridgeError, checkedDirectory, gitExecutable, pickProject, projectFileLimit, readText, redact, safePath,
   samePath, withinReadableScope, type Project } from "./projects.js";
 
 function classify(path: string) {
@@ -30,7 +30,7 @@ export async function inventory(project: Project, under: string | undefined, lim
       const parent = path.split("/").slice(0, -1).join("/");
       if (parent) await checkedDirectory(project.root, parent);
       const stat = await lstat(join(project.root, path));
-      if (!stat.isFile() || stat.nlink !== 1 || stat.size > 128 * 1024) return;
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size > projectFileLimit(project)) return;
       listed.add(path);
       if (files.length < limit) files.push({ path, kind, bytes: stat.size });
       else truncated = true;
@@ -69,7 +69,7 @@ export async function inventory(project: Project, under: string | undefined, lim
       await visit(under, 0);
     }
   }
-  if (project.trustedDeveloper && !truncated) {
+  if ((project.trustedDeveloper || project.freedomMode) && !truncated) {
     const paths = (await gitCommand(project, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])).stdout.split("\0");
     for (const path of paths) {
       if (!path) continue;
@@ -107,7 +107,7 @@ export async function searchDocuments(id: string, query: string, limit = 10) {
     if (bytes + file.bytes > 1024 * 1024) { budgetExhausted = true; continue; }
     bytes += file.bytes;
     let content;
-    try { content = redact(await readText(project.root, file.path), file.path, project.reviewedContent[file.path]); } catch { continue; }
+    try { content = redact(await readText(project.root, file.path, projectFileLimit(project)), file.path, project.reviewedContent[file.path]); } catch { continue; }
     const pathScore = terms.filter((term) => file.path.toLowerCase().includes(term)).length * 3;
     let match = { line: null as number | null, snippet: null as string | null, score: 0 };
     for (const [index, line] of content.split(/\r?\n/).entries()) {
@@ -196,7 +196,7 @@ export async function projectGitDiff(id: string, files: string[], staged: boolea
   for (const file of files) {
     const path = join(project.root, file);
     try {
-      await readText(project.root, file);
+      await readText(project.root, file, projectFileLimit(project));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       const parent = file.split("/").slice(0, -1).join("/");

@@ -1,8 +1,9 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidateSet('sonya','ivan')][string]$ProfileId,
-    [Parameter(Mandatory)][ValidateSet('Status','Login','Enable','Disable','SetDefault','SetAccess')][string]$Action,
-    [string[]]$ReadProjects, [string[]]$EditProjects
+    [Parameter(Mandatory)][ValidateSet('Status','Login','Enable','Disable','SetDefault','SetAccess','Bind')][string]$Action,
+    [string[]]$ReadProjects, [string[]]$EditProjects,
+    [ValidatePattern("^acct_[a-f0-9]{32}$")][string]$ExpectedFingerprint
 )
 
 $ErrorActionPreference = 'Stop'
@@ -10,9 +11,10 @@ $root = if ($env:CODEX_BRIDGE_STATE) { $env:CODEX_BRIDGE_STATE } else { Join-Pat
 $policy = if ($env:CODEX_BRIDGE_CONFIG) { $env:CODEX_BRIDGE_CONFIG } else { Join-Path $root 'projects.json' }
 $profileDirectory = if ($ProfileId -eq 'ivan') { Join-Path $root 'codex-profiles/ivan' } elseif ($env:CODEX_BRIDGE_SONYA_HOME) {
     $env:CODEX_BRIDGE_SONYA_HOME
-} else { Join-Path $env:USERPROFILE '.codex' }
+} else { Join-Path $root 'codex-profiles/sonya' }
 $installed = Join-Path $env:USERPROFILE '.codex/plugins/codex-bridge/mcp.json'
-$runtime = (Get-Content -LiteralPath $installed -Raw | ConvertFrom-Json).mcpServers.'codex-bridge'.env
+$server = (Get-Content -LiteralPath $installed -Raw | ConvertFrom-Json).mcpServers.'codex-bridge'
+$runtime = $server.env
 $cli = if ($env:CODEX_BRIDGE_CLI) { $env:CODEX_BRIDGE_CLI } else { $runtime.CODEX_BRIDGE_CLI }
 if (-not (Test-Path -LiteralPath $cli -PathType Leaf)) { throw 'Installed Codex CLI was not found.' }
 
@@ -45,7 +47,7 @@ function Invoke-ProfileCodex([string[]]$arguments, [switch]$capture) {
     } finally { $process.Dispose() }
 }
 
-if ($ProfileId -eq 'ivan') {
+if ($Action -in @('Login','Bind','Status')) {
     if ($Action -eq 'Login') { [void][IO.Directory]::CreateDirectory($profileDirectory) }
     foreach ($path in @((Split-Path -Parent $profileDirectory), $profileDirectory, (Join-Path $profileDirectory 'auth.json'))) {
         if ((Test-Path -LiteralPath $path) -and ((Get-Item -Force -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -53,17 +55,26 @@ if ($ProfileId -eq 'ivan') {
         }
     }
 }
+function Get-ProfileIdentity {
+    $bundle = Join-Path (Split-Path -Parent $installed) 'dist/index.mjs'
+    $previousCli = $env:CODEX_BRIDGE_CLI
+    try {
+        $env:CODEX_BRIDGE_CLI = $cli
+        $identity = & $server.command $bundle 'inspect-profile-account' $ProfileId | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0) { throw 'Codex account identity lookup failed.' }
+        return $identity
+    } finally { $env:CODEX_BRIDGE_CLI = $previousCli }
+}
 if ($Action -eq 'Status') {
-    [pscustomobject]@{ profileId=$ProfileId; authenticated=(Invoke-ProfileCodex @('login','status') -capture) }
+    Get-ProfileIdentity
     return
 }
 if ($Action -eq 'Login') {
-    if ($ProfileId -eq 'sonya') { throw 'Use the existing Codex Desktop sign-in for Sonya.' }
     if (Invoke-ProfileCodex @('login','status') -capture) { throw 'This profile already has a ChatGPT login.' }
     if (Test-Path -LiteralPath (Join-Path $profileDirectory 'auth.json')) { throw 'An existing credential file requires a deliberate local renewal with no Bridge tasks running.' }
     Invoke-ProfileCodex @('login','--device-auth')
     if (-not (Invoke-ProfileCodex @('login','status') -capture)) { throw 'ChatGPT login could not be verified.' }
-    Write-Host 'Login verified. Enable the profile separately to allow this private connector to use it.'
+    Write-Host 'Login verified. Use Status, then Bind with the fingerprint of the intended account.'
     return
 }
 $original=[IO.File]::ReadAllText($policy)
@@ -74,6 +85,12 @@ if ($Action -eq 'Enable') {
     if (-not (Invoke-ProfileCodex @('login','status') -capture)) { throw 'Complete a local ChatGPT login first.' }
     if ((Read-Host "Allow the private Bridge connector to use this account? Type $ProfileId") -cne $ProfileId) { throw 'Profile was not enabled.' }
     $profile.enabled=$true
+} elseif ($Action -eq 'Bind') {
+    if (-not $ExpectedFingerprint -or (Get-ProfileIdentity).actualAccountFingerprint -cne $ExpectedFingerprint) {
+        throw 'The supplied fingerprint does not match the current official Codex account observation.'
+    }
+    if ((Read-Host "Bind $ProfileId to $ExpectedFingerprint? Type $ProfileId") -cne $ProfileId) { throw 'Account binding was cancelled.' }
+    $profile.expectedAccountFingerprint = $ExpectedFingerprint
 } elseif ($Action -eq 'Disable') {
     $profile.enabled=$false
 } elseif ($Action -eq 'SetDefault') {

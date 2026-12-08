@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, opendir, realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { allowsFile, BridgeError, checkedDirectory, isArchivedPath, requireSafeText, safePath, samePath, type Project } from "./projects.js";
+import { allowsFile, BridgeError, checkedDirectory, isArchivedPath, freedomMediaPath, projectFileLimit, requireSafeText, safePath, samePath, type Project } from "./projects.js";
 
 export const sha = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 export const absent = async (path: string) => await lstat(path).then(() => false, (err: NodeJS.ErrnoException) => {
@@ -39,7 +39,7 @@ export async function readExactFile(root: string, path: string, maxBytes: number
 
 export function binaryAllowed(project: Project, path: string, write = false) {
   const key = process.platform === "win32" ? path.toLowerCase() : path;
-  return !isArchivedPath(project, path) && project.binaryResources.includes(safePath(path)) &&
+  return !isArchivedPath(project, path) && (project.binaryResources.includes(safePath(path)) || freedomMediaPath(project, path)) &&
     (!write || !project.readOnlyFiles.some(item => (process.platform === "win32" ? item.toLowerCase() : item) === key));
 }
 
@@ -50,10 +50,30 @@ export function structuralTextAllowed(project: Project, path: string, write = fa
     (!write || !readonly) && project.structuralTextFiles.includes(valid));
 }
 
+export function validateFreedomMedia(project: Project, path: string, data: Buffer) {
+  if (!freedomMediaPath(project, path) || project.binaryResources.includes(path)) return;
+  const ext = path.split(".").at(-1)?.toLowerCase();
+  const tag = data.toString("latin1", 0, 12);
+  const isMedia = ext === "png" ? data.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+    : ext === "jpg" || ext === "jpeg" ? data[0] === 255 && data[1] === 216 && data[2] === 255
+    : ext === "gif" ? /^GIF8[79]a/.test(tag)
+    : ext === "webp" ? tag.startsWith("RIFF") && tag.endsWith("WEBP")
+    : ext === "ico" ? data.length >= 6 && data.readUInt32LE(0) === 0x00010000
+    : ext === "woff" ? tag.startsWith("wOFF")
+    : ext === "woff2" ? tag.startsWith("wOF2")
+    : ext === "otf" ? tag.startsWith("OTTO")
+    : ext === "ttf" && data.length >= 4 && data.readUInt32BE(0) === 0x00010000;
+  if (!isMedia) throw new BridgeError("Project resource header does not match its file type: " + path);
+}
+
 export async function approvedStructuralFile(project: Project, path: string, write = false) {
-  if (binaryAllowed(project, path, write)) return readExactFile(project.root, path, 4 * 1024 * 1024);
+  if (binaryAllowed(project, path, write)) {
+    const bytes = await readExactFile(project.root, path, 4 * 1024 * 1024);
+    validateFreedomMedia(project, path, bytes);
+    return bytes;
+  }
   if (!structuralTextAllowed(project, path, write)) throw new BridgeError("File is outside the structural policy: " + path);
-  const bytes = await readExactFile(project.root, path, 128 * 1024);
+  const bytes = await readExactFile(project.root, path, projectFileLimit(project));
   requireStructuralText(project, path, bytes);
   return bytes;
 }
@@ -63,7 +83,7 @@ export function requireStructuralText(project: Project, path: string, bytes: Buf
   try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
   catch { throw new BridgeError("Structural source is not UTF-8: " + path); }
   if (bytes.includes(0)) throw new BridgeError("Structural source contains binary data: " + path);
-  requireSafeText(text, path, 128 * 1024, project);
+  requireSafeText(text, path, projectFileLimit(project), project);
 }
 
 export async function listTree(root: string, path: string) {

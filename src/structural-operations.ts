@@ -13,7 +13,7 @@ const checksum = z.string().regex(/^[a-f0-9]{64}$/);
 const pair = { source: relativePath, destination: relativePath };
 const archived = { archiveId: taskId, archiveSha256: checksum };
 const localChecks = z.array(z.strictObject({ id: projectId, recipe: buildRecipe, instructions: z.string().trim().min(1).max(500),
-  timeoutSeconds: z.number().int().min(1).max(1800).optional() })).max(20);
+  timeoutSeconds: z.number().int().min(1).max(604800).nullable().optional() })).max(20);
 export const structureRequest = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("copy_binary"), ...pair }),
   z.strictObject({ kind: z.literal("move_binary"), ...pair }),
@@ -148,7 +148,7 @@ async function capture(project: Project, head: string, request: Request) {
     next = Buffer.from(request.content);
   } else if (request.kind === "copy_binary" || request.kind === "move_binary") {
     await destination(project, request.destination);
-    next = await readExactFile(project.root, request.source, 4 * 1024 * 1024);
+    next = await approvedStructuralFile(project, request.source, request.kind === "move_binary");
     add(request.source, next);
   } else {
     if (request.kind === "rename_tree") {

@@ -14,6 +14,12 @@ internal static class Engine
         var verb = args[4];
         if (verb == "info")
         {
+            var cold = Path.Combine(args[1], "fixture-cold-engine");
+            if (args.Last().Contains(".OSType") && File.Exists(cold))
+            {
+                File.Delete(cold);
+                return 1;
+            }
             Console.WriteLine(args.Last().Contains(".MemTotal") ? "8 17179869184" : "linux");
             return 0;
         }

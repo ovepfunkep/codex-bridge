@@ -1,5 +1,6 @@
 {
   "defaultProfile": "ivan",
+  "taskTimeouts": { "edit": 3600, "ask": 3600, "review": 3600 },
   "workspaceExportDirectory": "C:/replace/with/an/existing/bridge-exports",
   "codexProfiles": {
     "sonya": { "enabled": true, "readProjects": ["fableshot", "demo"], "editProjects": ["demo"] },

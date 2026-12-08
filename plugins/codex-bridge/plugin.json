@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "codex-bridge",
-  "version": "1.7.0-rc.22",
+  "version": "1.7.0-rc.34",
   "description": "Локальный мост для разработки из ChatGPT с разрешённым контекстом, сессиями Codex и согласованным ревью.",
   "extensions": {
     "com.openai": {

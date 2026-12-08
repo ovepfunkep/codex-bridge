@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { profileStorageArgs, cli, codexEnvironment, codexSystemEnvironment, env, finishTree, repositoryGitSettings, restrictedSettings, windows } from "./codex.js";
 import { requireProfileCredentials, type CodexProfile } from "./profiles.js";
+import { verifyServerAccount } from "./account.js";
 import { BridgeError, redact, samePath } from "./projects.js";
 
 type Message = { id?: number | string; method?: string; params?: unknown; result?: unknown; error?: unknown };
@@ -180,6 +181,7 @@ export async function withAppServer<T>(cwd: string, profile: CodexProfile, opera
 
 export async function prepareFork(cwd: string, profile: CodexProfile, sourceSessionId: string, lastTurnId: string): Promise<string> {
   return withAppServer(cwd, profile, async (app) => {
+    await verifyServerAccount(app, profile);
     const result = z.object({
       thread: z.object({ id: z.uuid(), forkedFromId: z.uuid() }), cwd: z.string(), approvalPolicy: z.literal("never"),
       activePermissionProfile: z.object({ id: z.literal("bridge"), extends: z.null() }),

@@ -4,7 +4,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { readAccount } from "./account.js";
+import { inspectAccount, verifyServerAccount } from "./account.js";
 import { withAppServer, type AppServer } from "./app-server.js";
 import { requireProfile, type CodexProfile } from "./profiles.js";
 import type { ProfileId } from "./projects.js";
@@ -22,7 +22,7 @@ const threadSchema = z.object({
 });
 type Thread = z.infer<typeof threadSchema>;
 type Share = Project["sessions"][number];
-type Attachment = { profileId?: ProfileId; id: string; projectId: string; root: string; sessionId: string; lastTurnId: string; expiry: number };
+type Attachment = { profileId?: ProfileId; accountFingerprint?: string; id: string; projectId: string; root: string; sessionId: string; lastTurnId: string; expiry: number };
 let attachments: DatabaseSync;
 
 function attachmentStore() {
@@ -70,7 +70,10 @@ async function readShared(app: AppServer, project: Project, share: Share) {
 
 async function localObserver<T>(profile: CodexProfile, fn: (app: AppServer) => Promise<T>) {
   mkdirSync(stateRoot, { recursive: true, mode: 0o700 });
-  return withAppServer(stateRoot, profile, fn);
+  return withAppServer(stateRoot, profile, async app => {
+    await verifyServerAccount(app, profile);
+    return fn(app);
+  });
 }
 
 export async function listSessions(projectId: string, requested?: ProfileId) {
@@ -150,7 +153,7 @@ export async function attachSession(projectId: string, sessionId: string, reques
     await readShared(app, project, share);
     return completedTurn(app, sessionId);
   });
-  const attachment: Attachment = { profileId: profile.id, id: randomUUID(), projectId, root: project.root, sessionId,
+  const attachment: Attachment = { profileId: profile.id, accountFingerprint: profile.expectedAccountFingerprint, id: randomUUID(), projectId, root: project.root, sessionId,
     lastTurnId, expiry: Date.now() + expiresIn };
   const db = attachmentStore();
   db.prepare("DELETE FROM attachments WHERE expiry<=?").run(Date.now());
@@ -176,6 +179,8 @@ export async function resolveAttachment(projectId: string, attachmentId: string,
   if (requested && requested !== attachment.profileId) throw new BridgeError("The attachment belongs to another Codex profile.");
   if (attachment.projectId !== projectId) throw new BridgeError("This attachment belongs to a different project.");
   const { project, share, profile } = await shareFor(projectId, attachment.sessionId, attachment.profileId ?? "sonya");
+  if (!attachment.accountFingerprint || attachment.accountFingerprint !== profile.expectedAccountFingerprint)
+    throw new BridgeError("Attachment account is unverified or changed. Attach the approved session again.");
   if (!share.allowFork || !samePath(project.root, attachment.root)) throw new BridgeError("The owner changed the session policy.");
   return attachment;
 }
@@ -203,18 +208,9 @@ export function detachSession(attachmentId: string) {
 export async function runtimeInfo(requested?: ProfileId) {
   const profile = await requireProfile(requested);
   const [cliVersion, config] = await Promise.all([codexVersion(), configuration()]);
-  let identity: Awaited<ReturnType<typeof readAccount>> | undefined;
-  if (cliVersion) {
-    try {
-      identity = await localObserver(profile, readAccount);
-    } catch {
-      // Auth status is optional and its raw response can include account metadata.
-    }
-  }
-  return { profileId: profile.id, codexCliVersion: cliVersion, codexSdkVersion: null, codexSdkStatus: "not_used",
+  const identity = await inspectAccount(profile);
+  return { ...identity, codexCliVersion: cliVersion, codexSdkVersion: null, codexSdkStatus: "not_used",
     backend: "codex_exec_jsonl", sessionBackend: "codex_app_server_stdio",
-    authType: identity?.authType ?? "unavailable", identityVerified: identity?.identityVerified ?? false,
-    accountFingerprint: identity?.accountFingerprint ?? null, accountIdentitySource: identity?.accountIdentitySource ?? null,
     configuredModel: profile.defaultModel ?? config.model ?? null,
     configuredReasoningEffort: profile.defaultReasoningEffort ?? null,
     allowedModels: profile.allowedModels ?? null, allowedReasoningEfforts: profile.allowedReasoningEfforts ?? null,

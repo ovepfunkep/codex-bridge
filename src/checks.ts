@@ -1,3 +1,5 @@
+import { directGrants } from "./direct-development.js";
+import { validateFreedomMedia } from "./structural-files.js";
 import { spawn } from "node:child_process";
 import { operationChanged, waitForOperation } from "./operation-wait.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -14,7 +16,7 @@ import { basename, extname, join } from "node:path";
 import type { z } from "zod";
 import { checkWorkspace, database, prepareProjectCheck, readWorkspaceSource, transaction } from "./engineering.js";
 import { gitCommand, gitTarget } from "./git-workflow.js";
-import { allowsFile, BridgeError, ContentPolicyError, buildRecipe, checkedRoot, configuration, isArchivedPath, pickProject, redact, requireSafeText, safePath, samePath, stateRoot, workspaceExportRoot, writeFiles,
+import { allowsFile, BridgeError, ContentPolicyError, buildRecipe, checkedRoot, configuration, freedomMediaPath, isArchivedPath, pickProject, redact, requireSafeText, safePath, samePath, stateRoot, workspaceExportRoot, writeFiles,
   type Project } from "./projects.js";
 
 type Recipe = z.infer<typeof buildRecipe>;
@@ -24,8 +26,8 @@ const isQueued = (state: string) => state === "queued" || state === currentQueue
 type State = "queued" | typeof currentQueue | "running" | "completed" | "failed" | "cancelled" | "timed_out" | "unavailable";
 type Selection = z.infer<typeof browserSelection>;
 type Target = ({ projectId: string; checkId: string; expectedHead: string } |
-  { workspaceId: string; checkId: string; revision?: number; preview?: BrowserPreview }) & { selection?: Selection };
-type Spec = { checkId: string; head: string | null; revision: number | null; recipe?: Recipe; enginePath?: string; executorHash?: string;
+  { workspaceId: string; checkId: string; revision?: number; preview?: BrowserPreview }) & { selection?: Selection; executionMode?: "direct" | "isolated" };
+type Spec = { executionMode?: "direct" | "isolated"; checkId: string; head: string | null; revision: number | null; recipe?: Recipe; enginePath?: string; executorHash?: string;
   backend?: "app-server" | "docker"; preview?: { screenshots: number }; previewRequest?: BrowserPreview; selection?: Selection;
   profileRunId?: string; profileId?: string; requiresCheckRunIds?: string[]; profileSourceHash?: string };
 type Row = { id: string; project: string; root: string; workspace: string | null; spec: string; state: State;
@@ -101,7 +103,7 @@ function visible(record: Row) {
   const spec: Spec = JSON.parse(record.spec);
   const lifecycle = record.result ? JSON.parse(record.result) : {};
   return { checkRunId: record.id, projectId: record.project, workspaceId: record.workspace, checkId: spec.checkId,
-    head: spec.head, revision: spec.revision, status: isQueued(record.state) ? "queued" : record.state, requestedAt: new Date(record.requested).toISOString(),
+    head: spec.head, revision: spec.revision, executionMode: spec.executionMode ?? "isolated", status: isQueued(record.state) ? "queued" : record.state, requestedAt: new Date(record.requested).toISOString(),
     startedAt: record.started ? new Date(record.started).toISOString() : null,
     finishedAt: record.finished ? new Date(record.finished).toISOString() : null,
     elapsedMs: record.started && record.finished ? record.finished - record.started : null,
@@ -238,7 +240,8 @@ async function approvedInput(project: Project, path: string, android: boolean) {
       throw new BridgeError("Build input changed during capture.");
     }
     const value = data.subarray(0, received);
-    if (!binaryKinds.test(path)) {
+    if (binaryKinds.test(path)) validateFreedomMedia(project, path, value);
+    else {
       let text: string;
       try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(value); }
       catch { throw new ContentPolicyError({ code: "invalid_utf8", rule: "strict_utf8_decode", path }); }
@@ -257,18 +260,21 @@ async function capture(project: Project, workspaceId: string | null, revision: n
   const androidRoots = (capacitor ? android?.capacitorSourceRoots : android?.sourceRoots) ?? [];
   const paths = new Set([...project.buildRunner.inputs, ...((capacitor ? android?.capacitorInputs : android?.inputs) ?? [])]);
   for (const path of paths) if (isArchivedPath(project, path)) paths.delete(path);
-  const dynamicRoots = [...project.buildRunner.workspaceSourceRoots, ...androidRoots];
-  const withinDynamicRoots = (path: string) => dynamicRoots.some(root => path.startsWith(root + "/"));
+  const packageRoots = project.freedomMode ? [...paths].flatMap(path => path.endsWith("/package.json") ? [path.slice(0, -"/package.json".length)] : []) : [];
+  const rootPackage = !!project.freedomMode && paths.has("package.json");
+  const dynamicRoots = [...new Set([...project.buildRunner.workspaceSourceRoots, ...androidRoots, ...packageRoots])];
+  const withinDynamicRoots = (path: string) => rootPackage || dynamicRoots.some(root => path.startsWith(root + "/"));
   const withinAndroidRoots = (path: string) => androidRoots.some(root => path.startsWith(root + "/"));
   const sourceKind = (path: string) => workspaceSourceKinds.test(path) ||
-    (withinAndroidRoots(path) && fileKinds.test(path));
-  if (project.trustedDeveloper && dynamicRoots.length) {
-    const { stdout } = await gitCommand(project, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...dynamicRoots]);
+    (withinAndroidRoots(path) && fileKinds.test(path)) ||
+    (!!project.freedomMode && (binaryKinds.test(path) || /\.(?:toml|xml|ya?ml|webmanifest)$/i.test(path)));
+  if ((project.trustedDeveloper || project.freedomMode) && (rootPackage || dynamicRoots.length)) {
+    const { stdout } = await gitCommand(project, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...(rootPackage ? [] : dynamicRoots)]);
     for (const path of stdout.split("\0")) {
       if (!path || !withinDynamicRoots(path) || !sourceKind(path) || isArchivedPath(project, path)) continue;
       try { safePath(path); } catch { continue; }
-      if (!allowsFile(project, path) && !withinAndroidRoots(path)) continue;
-      requireBuildPath(path, Boolean(android));
+      if (!allowsFile(project, path) && !withinAndroidRoots(path) && !freedomMediaPath(project, path)) continue;
+      try { requireBuildPath(path, Boolean(android)); } catch (error) { if (project.freedomMode && error instanceof BridgeError) continue; throw error; }
       paths.add(path);
     }
     if (paths.size > 4000) throw new BridgeError("Dynamic build input count exceeds the limit.");
@@ -277,15 +283,21 @@ async function capture(project: Project, workspaceId: string | null, revision: n
   const pathKeys = new Set([...paths].map(pathKey));
   if (pathKeys.size !== paths.size) throw new BridgeError("Dynamic build input paths collide by case.");
   const workspaceOnly = new Set<string>();
+  const excludedWorkspaceChanges: string[] = [];
   const overlay = new Map<string, { text: string | null; base: string | null }>();
   if (workspaceId) {
     const workspace = await checkWorkspace(workspaceId, allowClosed);
     if (workspace.revision !== revision) throw new BridgeError("Workspace revision changed.");
+    if (workspace.project.id !== project.id || !samePath(workspace.project.root, project.root)) throw new BridgeError("Workspace belongs to a different build project.");
     const base = new Map(workspace.base);
     for (const [path, text] of workspace.data) {
       const original = base.get(path) ?? null;
       if (!paths.has(path)) {
         if (original === text) continue;
+        if (project.freedomMode && !pathKeys.has(pathKey(path)) && (!withinDynamicRoots(path) || !sourceKind(path))) {
+          excludedWorkspaceChanges.push(path);
+          continue;
+        }
         if (original !== null || text === null || pathKeys.has(pathKey(path)) ||
             !project.directEngineering?.allowCreate || !allowsFile(project, path, true) ||
             !withinDynamicRoots(path) ||
@@ -336,7 +348,7 @@ async function capture(project: Project, workspaceId: string | null, revision: n
       entries.push([path, checksum, data === original ? checksum : original && digest(original)]);
     }
   }
-  return { files, checksum: digest(JSON.stringify(entries.map(([path, sha]) => [path, sha]))), observation: digest(JSON.stringify(entries)) };
+  return { files, excludedWorkspaceChanges, checksum: digest(JSON.stringify(entries.map(([path, sha]) => [path, sha]))), observation: digest(JSON.stringify(entries)) };
 }
 
 export async function workspaceCheckEvidence(workspaceId: string, revision: number) {
@@ -462,7 +474,7 @@ async function androidTestResults(source: string) {
   return reports ? { testCounts, failedTests, partialTestReport: partial, failedTestsTruncated: testCounts.fail + testCounts.errors > failedTests.length } : {};
 }
 
-async function execute(id: string, initial: Project, executor: Executor, timeoutSeconds: number, preview: BrowserPreview | undefined) {
+async function execute(id: string, initial: Project, executor: Executor, timeoutSeconds: number | null, preview: BrowserPreview | undefined) {
   const record = row(id), spec: Spec = JSON.parse(record.spec);
   const cancelled = () => stopping || Boolean(row(id).cancelled);
   let sourceSnapshot: string | undefined;
@@ -502,8 +514,22 @@ async function execute(id: string, initial: Project, executor: Executor, timeout
     }
     if (cancelled()) { status = "cancelled"; return; }
     if (executor.kind === "docker") {
-      const backend = await docker(executor, ["info", "--format", "{{.OSType}}"], 5000, 4096, cancelled);
-      if (backend.code !== 0 || backend.stdout.toString().trim() !== "linux") throw new BridgeError("The local Docker Linux engine is unavailable.");
+      // Desktop can be starting at sign-in or waking its VM. Retry only this read-only probe.
+      stage("waiting_for_docker");
+      for (let attempt = 0; ; attempt++) {
+        const backend = await docker(executor, ["info", "--format", "{{.OSType}}"], 7000, 4096, cancelled);
+        if (cancelled()) { status = "cancelled"; return; }
+        if (backend.code === 0) {
+          if (backend.stdout.toString().trim() === "linux") break;
+          result.errorCode = "DOCKER_ENGINE_NOT_LINUX";
+          throw new BridgeError("Docker Desktop must be using the Linux container engine.");
+        }
+        if (attempt === 4) {
+          result.errorCode = "DOCKER_ENGINE_UNAVAILABLE";
+          throw new BridgeError("The Docker Linux engine did not become ready. Check Docker Desktop and its WSL backend.");
+        }
+        await new Promise(resolve => setTimeout(resolve, 2000));
+      }
       const image = await docker(executor, ["image", "inspect", "--format", "{{.Id}}", executor.imageId], 5000, 4096, cancelled);
       if (image.code !== 0 || image.stdout.toString().trim() !== executor.imageId) throw new BridgeError("The registered local build image is unavailable.");
     }
@@ -515,20 +541,28 @@ async function execute(id: string, initial: Project, executor: Executor, timeout
       throw new BridgeError("Check profile inputs changed after it was queued.");
     }
     result.checkedSourceHash = contents.checksum;
+    if (contents.excludedWorkspaceChanges.length) {
+      result.excludedWorkspaceChangeCount = contents.excludedWorkspaceChanges.length;
+      result.excludedWorkspaceChanges = contents.excludedWorkspaceChanges.slice(0, 50);
+    }
     if (cancelled()) { status = "cancelled"; return; }
     const runs = join(stateRoot, "build-checks");
     await mkdir(runs, { recursive: true, mode: 0o700 });
     await checkedRoot(runs);
     await mkdir(folder(id), { mode: 0o700 });
-    const source = join(folder(id), "source");
-    sourceSnapshot = source;
-    stage("copying_snapshot");
-    await writeFiles(source, contents.files);
+    const direct = spec.executionMode === "direct";
+    const source = direct ? registered.root : join(folder(id), "source");
+    const liveGrants = direct ? await directGrants(registered, [], "ask") : undefined;
+    if (!direct) {
+      sourceSnapshot = source;
+      stage("copying_snapshot");
+      await writeFiles(source, contents.files);
+    }
     if (/[,\r\n]/.test(source)) throw new BridgeError("Invalid snapshot mount path.");
     let dockerImage = executor.kind === "docker" ? executor.imageId : undefined;
     let provisioned: string | undefined;
     const capturedLock = contents.files.get("web/package-lock.json");
-    if (registered.buildRunner?.dependencyCache && (executor.kind === "app-server" ? executor.web : !executor.android || executor.android.mode === "capacitor")) {
+    if (!direct && registered.buildRunner?.dependencyCache && (executor.kind === "app-server" ? executor.web : !executor.android || executor.android.mode === "capacitor")) {
       stage("provisioning_dependencies");
       for (const path of [".npmrc", "web/.npmrc"]) {
         const exists = await lstat(join(registered.root, path)).catch((error: NodeJS.ErrnoException) => {
@@ -554,7 +588,7 @@ async function execute(id: string, initial: Project, executor: Executor, timeout
         await writeFile(dependencyRequest, plan.rawLock, { flag: "wx", mode: 0o600 });
       }
     }
-    if (executor.kind === "app-server") {
+    if (!direct && executor.kind === "app-server") {
       stage("preparing_dependencies");
       await prepareCommandCheck(executor, source, capturedLock, cancelled, provisioned);
     }
@@ -572,8 +606,8 @@ async function execute(id: string, initial: Project, executor: Executor, timeout
       const recipe = commandRecipes.find(candidate => candidate === spec.recipe);
       if (!recipe) throw new BridgeError("Unsupported offline check.");
       stage("starting_executor");
-      run = await runCommandCheck(executor, recipe, source, join(folder(id), "command-home"), timeoutSeconds * 1000, logLimit,
-        cancelled, output, () => stage("executing"));
+      run = await runCommandCheck(executor, recipe, source, join(folder(id), "command-home"), timeoutSeconds === null ? Infinity : timeoutSeconds * 1000, logLimit,
+        cancelled, output, () => stage("executing"), liveGrants && {grants:liveGrants,inputs:[...contents.files.keys()]});
       result.workerClosed = run.closed;
       if (!run.closed || run.failure) {
         stdout = safeLog(run.stdout, run.truncated);
@@ -620,7 +654,7 @@ async function execute(id: string, initial: Project, executor: Executor, timeout
         "--mount", "type=bind,source=" + source + ",target=/input,readonly",
         ...requestMount, "--workdir", "/work", "--entrypoint", entrypoint, dockerImage!,
         ...(executor.android ? [] : ["-NoLogo", "-NoProfile", "-NonInteractive"]), ...invocation],
-        10_000, 4096, cancelled);
+        40_000, 4096, cancelled);
       if (created.code !== 0) {
         const detail = created.stderr.toString("utf8");
         const errorCode = created.stopped === "timed_out" ? "DOCKER_CREATE_TIMEOUT"
@@ -634,7 +668,7 @@ async function execute(id: string, initial: Project, executor: Executor, timeout
         throw new BridgeError("Docker refused the isolated build container (" + errorCode + ").");
       }
       stage("executing");
-      run = await docker(executor, ["start", "--attach", container(id)], timeoutSeconds * 1000, logLimit, cancelled, output);
+      run = await docker(executor, ["start", "--attach", container(id)], timeoutSeconds === null ? Infinity : timeoutSeconds * 1000, logLimit, cancelled, output);
       if (!run.stopped && (run.code === null || run.code >= 125)) {
         const inspected = await docker(executor, ["inspect", "--format", "{{.State.OOMKilled}} {{.State.ExitCode}}", container(id)], 3000, 256);
         const state = /^(true|false) (\d+)$/.exec(inspected.stdout.toString().trim());
@@ -647,6 +681,10 @@ async function execute(id: string, initial: Project, executor: Executor, timeout
     stderr = safeLog(run.stderr, run.truncated);
     status = run.stopped ?? (run.code === 0 ? "completed" : "failed");
     result = { ...result, exitCode: run.stopped ? null : run.code, truncated: run.truncated, ...diag(stdout, stderr) };
+    if (direct && spec.recipe === "unit-tests" && status === "completed" && !diag(stdout,stderr).testCounts?.tests) {
+      status = "failed";
+      result.reason = "The live runner did not report any executed tests.";
+    }
     if (spec.recipe === "browser-tests") {
       result.browserTimingsMs = Object.fromEntries([...stdout.matchAll(/(?:^|\n)BRIDGE_BROWSER_TIMING (copy_inputs|copy_dependencies|web_build|playwright) (\d{1,8})(?=\n|$)/g)]
         .map(([, phase, observed]) => [phase, Number(observed)]));
@@ -660,9 +698,9 @@ async function execute(id: string, initial: Project, executor: Executor, timeout
     const observed = await capture(registered, record.workspace, spec.revision, spec.recipe).catch(() => null);
     const after = await gitTarget(registered).catch(() => null);
     const sourceChanged = !observed || observed.observation !== contents.observation || after?.head !== spec.head;
-    result = { ...result, sourceChanged, potentiallyStale: sourceChanged, fingerprintScope: registered.trustedDeveloper ? "registered_and_dynamic_inputs" : "registered_inputs", backend: executor.kind };
+    result = { ...result, sourceChanged, potentiallyStale: sourceChanged, fingerprintScope: direct ? "registered_source_inputs_live_runtime" : (registered.trustedDeveloper || registered.freedomMode) ? "registered_and_dynamic_inputs" : "registered_inputs", backend: executor.kind };
     stage("collecting");
-    if ((status === "completed" || ((spec.preview || spec.recipe === "browser-tests" || spec.recipe?.startsWith("android-")) && status === "failed")) && !cancelled()) {
+    if (!direct && (status === "completed" || ((spec.preview || spec.recipe === "browser-tests" || spec.recipe?.startsWith("android-")) && status === "failed")) && !cancelled()) {
       const outputs = executor.kind === "docker"
         ? await collectArtifacts(executor, id, spec, contents.checksum, status === "completed", cancelled)
         : await collectCommandArtifact(id, source, spec, contents.checksum);
@@ -768,7 +806,9 @@ async function pumpChecks() {
       if (!alive(entry.pid as number | null)) await allowed(String(entry.id)).catch(() => {});
     }
     const pending = database().prepare("SELECT * FROM check_runs WHERE state IN ('queued','queued_v2') ORDER BY requested,rowid LIMIT 250").all() as Row[];
-    const parallelism = pending.length ? (await configuration()).buildRunner?.dockerParallelism ?? 1 : 1;
+    const runnerPolicy = pending.length ? (await configuration()).buildRunner : undefined;
+    const parallelism = runnerPolicy?.dockerParallelism ?? 1;
+    const appParallelism = runnerPolicy?.appServerParallelism ?? 1;
     for (const queued of pending) {
       if (stopping) break;
       const spec: Spec = JSON.parse(queued.spec);
@@ -796,7 +836,7 @@ async function pumpChecks() {
             }
             if (need.cpus > budget.cpus || need.memory > budget.memory || freemem() < gib) return false;
           }
-        } else if (active.length) return false;
+        } else if (active.length >= appParallelism || (active.length && freemem() < gib)) return false;
         return database().prepare("UPDATE check_runs SET state='running',started=?,pid=? WHERE id=? AND state IN ('queued','queued_v2') AND cancelled=0")
           .run(Date.now(), process.pid, queued.id).changes === 1;
       });
@@ -848,7 +888,12 @@ async function planCheck(input: Target) {
   const advisory = "expectedHead" in input ? await prepareProjectCheck(input.projectId, input.expectedHead, input.checkId) : null;
   const git = advisory?.git ?? await gitTarget(project).catch(() => null);
   const executor = project.allowTasks && check.recipe ? await executorFor(project, check.recipe) : null;
-  const spec: Spec = { checkId: check.id, head: git?.head ?? null, revision: workspace?.revision ?? null, recipe: check.recipe, enginePath: executor?.executable, backend: executor?.kind,
+  if (input.executionMode === "direct") {
+    if (workspace || executor?.kind !== "app-server" || (check.recipe !== "typecheck" && check.recipe !== "unit-tests"))
+      throw new BridgeError("Direct checks require the live project and a registered App Server typecheck or unit-test recipe.");
+    await directGrants(project, [], "ask");
+  }
+  const spec: Spec = { executionMode: input.executionMode, checkId: check.id, head: git?.head ?? null, revision: workspace?.revision ?? null, recipe: check.recipe, enginePath: executor?.executable, backend: executor?.kind,
     executorHash: executor && digest(JSON.stringify(executor)) || undefined,
     preview: preview && { screenshots: preview.actions.filter(action => action.kind === "screenshot").length }, previewRequest: preview, selection };
   if (executor?.kind === "docker" && (selection?.workers ?? 1) > 2) {
@@ -870,6 +915,8 @@ function enqueue(plans: Awaited<ReturnType<typeof planCheck>>[]) {
       throw new BridgeError("The active check queue is full.");
     }
     if (plans.some(plan => plan.available)) {
+      for (const plan of plans) if (plan.available && database().prepare("SELECT 1 FROM direct_reservations WHERE root=?").get(plan.project.root))
+        throw new BridgeError("A direct writer is active or requires local recovery.");
       const retained = database().prepare(`SELECT
         (SELECT coalesce(sum(length(CAST(stdout AS BLOB)) + length(CAST(stderr AS BLOB))),0) FROM check_runs) +
         (SELECT coalesce(sum(json_extract(a.value,'$.bytes')),0) FROM check_runs c, json_each(c.result,'$.artifacts') a) AS n`).get();

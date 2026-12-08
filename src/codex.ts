@@ -52,6 +52,8 @@ export async function isCodexAvailable() {
 }
 
 export interface Outcome {
+  directChanges?: { changedMainProject: boolean | null; gitConflict?: boolean; recoveryAllowed: boolean; gitBefore?: object; gitAfter?: object; attribution: string };
+  accountIdentity?: ReturnType<typeof import("./account.js").accountIdentity>;
   sessionId?: string;
   answer?: string;
   error?: string;
@@ -146,9 +148,11 @@ export function finishTree(pid: number) {
   return Promise.resolve(true);
 }
 
-export function restrictedSettings(cwd: string, write: boolean) {
-  const filesystem = '{":minimal"="read",' + JSON.stringify(cwd.replaceAll("\\", "/"))
-    + '="' + (write ? "write" : "read") + '"}';
+export function restrictedSettings(cwd: string, write: boolean, exactReadFiles?: string[], liveWriteRoots: string[] = [], liveDeniedPaths: string[] = []) {
+  const entries = exactReadFiles?.map(path => [path, "read"])
+    .concat(liveWriteRoots.map(path => [path, "write"]), liveDeniedPaths.map(path => [path, "deny"])) ?? [[cwd, write ? "write" : "read"]];
+  const filesystem = '{":minimal"="read",' + entries.map(([path, mode]) =>
+    JSON.stringify(path.replaceAll("\\", "/")) + "=" + JSON.stringify(mode)).join(",") + "}";
   return [
     'approval_policy="never"', 'default_permissions="bridge"', "permissions.bridge.filesystem=" + filesystem,
     "permissions.bridge.network.enabled=false", 'web_search="disabled"', "mcp_servers={}", "plugins={}",
@@ -166,6 +170,11 @@ export function restrictedSettings(cwd: string, write: boolean) {
 }
 
 function diagnoseCodexFailure(message: string) {
+  if (/failed to load AGENTS\.md instructions/i.test(message) &&
+      /(?:os error 5\b|permission denied|access is denied|access denied)/i.test(message)) {
+    return { error: "CODEX_PROJECT_INSTRUCTIONS_ACCESS_DENIED",
+      errorDetail: "Codex could not read project instructions at startup. Verify read access to AGENTS.md or AGENTS.override.md in the project policy." };
+  }
   if (/MXC requires nonempty Unicode host SystemDrive/i.test(message)) {
     return { error: "CODEX_MXC_HOST_SYSTEM_DRIVE_MISSING", errorDetail: "MXC could not start because Codex did not receive the Windows host SystemDrive." };
   }
@@ -193,9 +202,14 @@ export function runCodex(options: {
   reasoningEffort?: string;
   repositoryGit?: string;
   inline?: boolean;
-  timeoutMs: number;
+  exactReadFiles?: string[];
+  liveWriteRoots?: string[];
+  liveDeniedPaths?: string[];
+  livePath?: string;
+  timeoutMs: number | null;
+  assertAccountUnchanged: () => void;
   cancelled: () => boolean;
-  progress: (type: string, sessionId?: string) => void;
+  progress: (type: string, sessionId?: string, message?: string) => void;
 }): Promise<Outcome> {
   if (process.env.CODEX_BRIDGE_CLI && !isAbsolute(cli)) {
     return Promise.resolve({ state: "failed", exitCode: null, truncated: false, error: "INVALID_CODEX_PATH" });
@@ -203,17 +217,20 @@ export function runCodex(options: {
   if (options.cancelled()) {
     return Promise.resolve({ state: "cancelled", exitCode: null, truncated: false, error: "CANCEL_REQUESTED" });
   }
-  const args = ["--strict-config", ...restrictedSettings(options.cwd, options.write), ...profileStorageArgs(options.profile), "exec", "--ignore-user-config", "--ignore-rules",
+  const args = ["--strict-config", ...restrictedSettings(options.cwd, options.write, options.exactReadFiles, options.liveWriteRoots, options.liveDeniedPaths), ...profileStorageArgs(options.profile), "exec", "--ignore-user-config", "--ignore-rules",
     "--skip-git-repo-check", "--json", "--color", "never"];
   if (options.model) args.push("--model", options.model);
   if (options.reasoningEffort) args.push("-c", "model_reasoning_effort=" + JSON.stringify(options.reasoningEffort));
   if (options.inline) args.push("-c", "features.shell_tool=false", "-c", "features.skill_search=false");
+  if (options.exactReadFiles) args.push("-c", "shell_environment_policy.set.PYTHONDONTWRITEBYTECODE=\"1\"");
+  if (options.livePath) args.push("-c", "shell_environment_policy.set.PATH=" + JSON.stringify(options.livePath));
   const environment: NodeJS.ProcessEnv = codexEnvironment(options.profile);
   if (options.repositoryGit) args.push(...repositoryGitSettings(options.repositoryGit, environment));
   if (options.resume) args.push("resume", options.resume);
   args.push("-");
 
   return new Promise((resolve) => {
+    options.assertAccountUnchanged();
     const child = spawn(cli, args, {
       cwd: options.cwd, env: environment, stdio: ["pipe", "pipe", "pipe"], shell: false, windowsHide: true,
       detached: !windows,
@@ -310,16 +327,16 @@ export function runCodex(options: {
           }
           break;
       }
-      if (["thread.started", "turn.started", "turn.completed", "turn.failed", "item.completed"].includes(event.type)) {
+      if (["thread.started", "turn.started", "turn.completed", "turn.failed", "item.started", "item.updated", "item.completed"].includes(event.type)) {
         try {
-          options.progress(event.type, sessionId);
+          options.progress(event.type, sessionId, event.type === "item.completed" && event.item?.type === "agent_message" ? answer?.slice(0, 2048) : undefined);
         } catch {
           stop("failed", "BRIDGE_STATE_UNAVAILABLE");
         }
       }
     }
 
-    const timer = setTimeout(() => stop("timed_out", "CODEX_TIMEOUT"), options.timeoutMs);
+    const timer = options.timeoutMs === null ? undefined : setTimeout(() => stop("timed_out", "CODEX_TIMEOUT"), options.timeoutMs);
     const poll = setInterval(() => {
       try {
         if (options.cancelled()) stop("cancelled", "CANCEL_REQUESTED");

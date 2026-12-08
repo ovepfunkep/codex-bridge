@@ -7,6 +7,11 @@ import { redact, secretDiagnostics, type SecretDiagnostic } from "./secrets.js";
 export { redact, secretDiagnostics } from "./secrets.js";
 
 export class BridgeError extends Error {}
+export class BridgeDiagnosticError extends BridgeError {
+  constructor(readonly code: string, readonly stage: string, message: string, readonly systemCode?: string) {
+    super(message);
+  }
+}
 export class ContentPolicyError extends BridgeError {
   constructor(readonly diagnostic: SecretDiagnostic | { code: string; rule: string; path?: string; line?: number; column?: number }) {
     super([diagnostic.code, diagnostic.rule, diagnostic.path,
@@ -31,6 +36,7 @@ export const paths = z.array(relativePath).min(1).max(64);
 export const profileId = z.enum(["sonya", "ivan"]);
 export type ProfileId = z.infer<typeof profileId>;
 export const modelName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/);
+export const taskTimeout = z.number().int().min(1).max(7 * 24 * 3600).nullable();
 export const reasoningEffort = z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/);
 export const modelPolicy = z.strictObject({
   defaultModel: modelName.optional(), defaultReasoningEffort: reasoningEffort.optional(),
@@ -38,6 +44,7 @@ export const modelPolicy = z.strictObject({
   allowedReasoningEfforts: z.array(reasoningEffort).min(1).max(20).optional(),
 });
 const profilePolicy = z.strictObject({
+  expectedAccountFingerprint: z.string().regex(/^acct_[a-f0-9]{32}$/).optional(),
   enabled: z.boolean(), readProjects: z.array(projectId).max(24), editProjects: z.array(projectId).max(24),
 }).extend(modelPolicy.shape);
 const gitBranch = z.string().max(100).regex(/^[a-zA-Z0-9][a-zA-Z0-9_/-]*$/);
@@ -45,16 +52,21 @@ const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
 const absolutePath = z.string().refine(isAbsolute);
 export const buildRecipe = z.enum(["typecheck", "unit-tests", "web-build", "browser-tests", "visual-preview",
   "android-debug-build", "android-unit-tests", "android-lint", "android-instrumented-tests"]);
-const fileLimit = 128 * 1024;
+export const fileLimit = 128 * 1024;
+export const freedomDefaults = { fileBytes: 4 * 1024 * 1024, snapshotBytes: 40 * 1024 * 1024 };
+export const projectFileLimit = (project: Project) => project.freedomMode?.fileBytes ?? fileLimit;
 const configSchema = z.strictObject({
   defaultProfile: profileId.default("sonya"),
   codexProfiles: z.strictObject({ sonya: profilePolicy.optional(), ivan: profilePolicy.optional() }).default({}),
   workspaceExportDirectory: z.string().refine(isAbsolute).optional(),
   buildRunner: z.strictObject({
     dockerExecutable: absolutePath.optional(),
+    appServerParallelism: z.number().int().positive().default(1),
     dockerParallelism: z.number().int().min(1).max(3).default(1),
     appServer: z.strictObject({ executable: absolutePath, checksum: sha256 }).optional(),
   }).optional(),
+  taskTimeouts: z.strictObject({ edit: taskTimeout.optional(), ask: taskTimeout.optional(), review: taskTimeout.optional() }).default({}),
+  taskParallelism: z.number().int().positive().nullable().default(2),
   captureRateLimits: z.boolean().default(false),
   gitExecutable: z.string().refine(isAbsolute).optional(),
   model: z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/).optional(),
@@ -65,8 +77,11 @@ const configSchema = z.strictObject({
     files: z.array(z.string()).max(256),
     readOnlyFiles: z.array(relativePath).max(100).default([]),
     readRoots: z.array(z.string()).max(16).default([]),
+    freedomMode: z.strictObject({ fileBytes: z.number().int().positive().max(64 * 1024 * 1024).default(freedomDefaults.fileBytes),
+      snapshotBytes: z.number().int().positive().max(256 * 1024 * 1024).default(freedomDefaults.snapshotBytes) }).optional(),
     archivedPaths: z.array(relativePath).max(64).default([]),
     binaryResources: z.array(relativePath).max(256).default([]),
+    mcpArtifactFiles: z.array(relativePath).max(32).default([]),
     structuralTextFiles: z.array(relativePath).max(256).default([]),
     workflowWriteFiles: z.array(relativePath).max(32).default([]),
     sessions: z.array(z.strictObject({
@@ -79,6 +94,12 @@ const configSchema = z.strictObject({
     })).max(25).default([]),
     allowTasks: z.boolean().default(false),
     trustedDeveloper: z.boolean().default(false),
+    directDevelopment: z.strictObject({ readOnly: z.boolean().default(false), files: paths.optional().default([]),
+      writeRoots: z.array(relativePath).max(16).default([]), readRoots: z.array(relativePath).max(24).default([]),
+      runtimeRoots: z.array(absolutePath).max(16).default([]), executableDirectories: z.array(absolutePath).max(12).default([]),
+      excludedPaths: z.array(relativePath).max(32).default([]),
+      readOnlyPaths: z.array(relativePath).max(32).default([]),
+    }).optional(),
     reviewedContent: z.record(relativePath, z.array(sha256).min(1).max(32)).default({}),
     buildRunner: z.strictObject({
       imageId: z.string().regex(/^sha256:[a-f0-9]{64}$/).optional(),
@@ -124,7 +145,7 @@ const configSchema = z.strictObject({
     directEngineering: z.strictObject({
       allowCreate: z.boolean().default(false), allowDelete: z.boolean().default(false),
       localChecks: z.array(z.strictObject({ id: projectId, instructions: z.string().min(1).max(500), recipe: buildRecipe.optional(),
-        timeoutSeconds: z.number().int().min(1).max(1800).default(600) })).max(20).default([]),
+        timeoutSeconds: taskTimeout.default(600) })).max(20).default([]),
       checkProfiles: z.record(projectId, z.array(z.strictObject({ checkId: projectId,
         after: z.array(projectId).max(12).default([]) })).min(1).max(12)).default({}),
     }).optional(),
@@ -184,6 +205,9 @@ export function validateConfiguration(value: unknown) {
     const files = new Set(project.files.map((path) => folded(safePath(path))));
     if (files.size !== project.files.length) throw new BridgeError("Duplicate project file.");
     for (const path of project.readOnlyFiles) safePath(path);
+    if (project.directDevelopment) {
+      for (const path of [...project.directDevelopment.files, ...project.directDevelopment.readRoots, ...project.directDevelopment.writeRoots]) safePath(path);
+    }
     for (const root of project.readRoots) safePath(root);
     if (new Set(project.archivedPaths.map(path => folded(safePath(path)))).size !== project.archivedPaths.length) throw new BridgeError("Duplicate archived path.");
     if (new Set(project.structuralTextFiles.map(path => folded(safePath(path)))).size !== project.structuralTextFiles.length ||
@@ -255,6 +279,21 @@ const ordinaryProjectText = /\.(?:[cm]?[jt]sx?|css|scss|html|md|txt|jsonc?|toml|
 const ordinaryProjectName = /(?:^|\/)(?:Dockerfile|Makefile|LICENSE|README|gradlew)$/i;
 const privateProjectFile = /(?:^|\/)(?:training-data|keystores?|signing|auth(?:orization)?|\.git)(?:\/|$)|(?:^|\/)(?:local|keystore|signing|release)\.properties$/i;
 
+export function allowsTaskDirectory(project: Project, path: string) {
+  return !isArchivedPath(project, safePath(path)) && !omittedScope.test(path) && !privateProjectFile.test(path) && !privateBasename.test(path);
+}
+
+export function approvedTaskFixtures(project: Project) {
+  return project.files.filter(path => /(?:^|\/)fixtures\//i.test(path) && /\.json$/i.test(path) &&
+    !isArchivedPath(project,path) &&
+    allowsTaskDirectory(project,path.replace(/(^|\/)fixtures(?=\/)/gi,"$1synthetic-fixtures")));
+}
+
+export function freedomMediaPath(project: Project, path: string) {
+  return !!project.freedomMode && /\.(?:png|jpe?g|gif|webp|ico|woff2?|ttf|otf)$/i.test(safePath(path)) &&
+    !isArchivedPath(project, path) && !omittedScope.test(path) && !privateBasename.test(path) && !privateProjectFile.test(path);
+}
+
 export function structuralTextCandidate(path: string) {
   return !privateProjectFile.test(path) && !/(?:^|\/)(?:private|personal(?:-data)?|exports?|dumps?|diary|build|dist|artifacts|uploads?|archives?)(?:\/|$)/i.test(path) &&
     (/\.(?:kt|kts|java|tsx?|[cm]?jsx?|css|scss|svg|xml|md|gradle)$/i.test(path) || /(?:^|\/)\.gitignore$/.test(path));
@@ -276,7 +315,7 @@ export function allowsFile(project: Project, path: string, write = false) {
   if (write && (sensitive || project.readOnlyFiles.some((file) => folded(file) === folded(path)))) return false;
   if (!write && project.readOnlyFiles.includes(path)) return true;
   return project.files.includes(path)
-    || (project.trustedDeveloper && (ordinaryProjectText.test(path) || ordinaryProjectName.test(path)) && !omittedScope.test(path)
+    || ((project.trustedDeveloper || project.freedomMode) && (ordinaryProjectText.test(path) || ordinaryProjectName.test(path)) && !omittedScope.test(path)
       && !privateBasename.test(path) && !privateProjectFile.test(path))
     || (withinReadableScope(project, path) && sourceSuffix.test(path) && !privateBasename.test(path));
 }
@@ -312,7 +351,7 @@ export async function checkedRoot(input: string) {
   return root;
 }
 
-export async function readText(root: string, relative: string): Promise<string> {
+export async function readText(root: string, relative: string, limit = fileLimit): Promise<string> {
   const parts = safePath(relative).split("/");
   let path = root;
   for (const part of parts) {
@@ -325,20 +364,23 @@ export async function readText(root: string, relative: string): Promise<string> 
   const before = await lstat(path);
   if (!before.isFile() || before.nlink !== 1)
     throw new ContentPolicyError({ code: "unsafe_file", rule: "unlinked_regular_file", path: relative });
-  if (before.size > fileLimit) throw new ContentPolicyError({ code: "file_too_large", rule: "max_utf8_bytes", path: relative });
+  if (before.size > limit) throw new ContentPolicyError({ code: "file_too_large", rule: "max_utf8_bytes", path: relative });
   const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
     const opened = await handle.stat();
-    if (!opened.isFile() || opened.nlink !== 1 || opened.ino !== before.ino || opened.dev !== before.dev
+    if (!opened.isFile() || opened.nlink !== 1 || opened.ino !== before.ino || opened.dev !== before.dev || opened.size !== before.size || opened.size > limit
       || folded(await realpath(path)) !== folded(path)) throw new BridgeError("File changed during access.");
-    const buffer = Buffer.alloc(fileLimit + 1);
+    const buffer = Buffer.alloc(opened.size + 1);
     let length = 0;
     while (length < buffer.length) {
       const { bytesRead } = await handle.read(buffer, length, buffer.length - length);
       if (!bytesRead) break;
       length += bytesRead;
     }
-    if (length > fileLimit) throw new ContentPolicyError({ code: "file_too_large", rule: "max_utf8_bytes", path: relative });
+    const final = await handle.stat();
+    if (length !== opened.size || final.mtimeMs !== opened.mtimeMs || final.size !== opened.size || final.nlink !== 1)
+      throw new BridgeError("File changed during access.");
+    if (length > limit) throw new ContentPolicyError({ code: "file_too_large", rule: "max_utf8_bytes", path: relative });
     if (buffer.subarray(0, length).includes(0)) throw new ContentPolicyError({ code: "binary_file", rule: "nul_byte", path: relative });
     try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer.subarray(0, length)); }
     catch { throw new ContentPolicyError({ code: "invalid_utf8", rule: "strict_utf8_decode", path: relative }); }
@@ -351,10 +393,10 @@ export async function readFiles(project: Project, files: string[], limit: number
   let size = 0;
   const output = new Map<string, string>();
   for (const path of files) {
-    const text = await readText(project.root, path);
+    const text = await readText(project.root, path, projectFileLimit(project));
     size += Buffer.byteLength(text);
     if (size > limit) throw new BridgeError("Selected files exceed the combined size limit.");
-    if (rejectSecrets) requireSafeText(text, path, fileLimit, project);
+    if (rejectSecrets) requireSafeText(text, path, projectFileLimit(project), project);
     const safe = redact(text, path, project.reviewedContent[path]);
     output.set(path, safe);
   }
