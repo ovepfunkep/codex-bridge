@@ -3,7 +3,7 @@ import { constants, type Stats } from "node:fs";
 import { lstat, open, opendir, realpath } from "node:fs/promises";
 import { delimiter, join, normalize, relative, isAbsolute, parse } from "node:path";
 import { BridgeError, BridgeDiagnosticError, allowsFile, allowsTaskDirectory, checkedRoot, configuration, projectFileLimit,
-  readText, redact, requireSafeText, safePath, samePath, stateRoot, ContentPolicyError, isArchivedPath, type Project } from "./projects.js";
+  readText, redact, requireSafeText, safePath, samePath, stateRoot, ContentPolicyError, isArchivedPath, isProjectReadOnlyRoot, type Project } from "./projects.js";
 import { binaryAllowed, readExactFile, sha, validateFreedomMedia } from "./structural-files.js";
 import { windows, type Outcome } from "./codex.js";
 import { gitCommand, requireGitWrite } from "./git-workflow.js";
@@ -23,6 +23,7 @@ const protectedName = /(?:^|\/)(?:\.git|\.github|\.ssh|\.aws|\.codex|\.azure|\.g
 const privateScope = /(?:^|\/)(?:private|personal(?:-data)?|diary|keystores?|signing|training-data|(?:signing|keystore|release)(?:[-.][^/]*)?\.properties)(?:\/|$)/i;
 const unsafeLiveName = /(?:^|\/)(?:\.{1,2}|[.]?| +[^/]*|[^/]*[. ]|(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.[^/]*)?)(?:\/|$)|[\\:<>"|?*~\x00-\x1f\x7f]/i;
 const readOnlyLive = (project: Project, path: string) =>
+  isProjectReadOnlyRoot(project,path) ||
   [...project.readOnlyFiles,...project.directDevelopment!.readOnlyPaths].some(root => inPath(path,root));
 
 function liveName(project: Project, path: string) {
@@ -62,7 +63,8 @@ const policyHash = (project: Project) => {
   const {excludedPaths, readOnlyPaths, ...policy} = project.directDevelopment!;
   return checksum(JSON.stringify([normalize(project.root).toLowerCase(), {...policy,
     ...(excludedPaths.length ? {excludedPaths} : {}), ...(readOnlyPaths.length ? {readOnlyPaths} : {})},
-    project.directEngineering?.allowCreate, project.directEngineering?.allowDelete, project.workflow?.branch]));
+    project.directEngineering?.allowCreate, project.directEngineering?.allowDelete, project.workflow?.branch,
+    ...(project.readOnlyRoots.length ? [project.readOnlyRoots] : [])]));
 };
 
 export function directPermissionRequired(project: Project, kind: "ask" | "edit" | "review") {
@@ -233,10 +235,29 @@ async function externalRuntime(path: string) {
   return root;
 }
 
+// A read-only child of a writable directory does not prevent renaming the parent on Windows.
+// Keep the full ancestor chain read-only and grant write access only to disjoint siblings.
+async function directWriteGrants(project: Project, roots: string[], blocked: string[]) {
+  const read: string[] = [], write: string[] = [];
+  async function visit(path: string) {
+    const target = join(project.root,path);
+    if (!liveName(project,path) || blocked.some(entry => samePath(entry,target))) return;
+    if (isProjectReadOnlyRoot(project,path)) { read.push(target); return; }
+    if (!project.readOnlyRoots.some(root => within(root,path))) { write.push(target); return; }
+    read.push(target);
+    for await (const entry of await opendir(await checkedRoot(target))) {
+      if (entry.isFile() || entry.isDirectory()) await visit(path + "/" + entry.name);
+    }
+  }
+  for (const root of roots) await visit(root);
+  return {read,write};
+}
+
 export async function directGrants(project: Project, selected: string[], kind: "ask" | "edit" | "review"): Promise<Grants> {
   directPermissionRequired(project, kind);
   const policy = project.directDevelopment!;
   const write = kind === "edit" ? policy.writeRoots : [];
+  if (write.some(root => isProjectReadOnlyRoot(project,root))) throw new BridgeError("Direct write root is read-only.");
   if (write.some(root => policy.readRoots.some(read => root.toLowerCase() === read.toLowerCase() || within(root,read) || within(read,root))))
     throw new BridgeError("Live read and write directory grants must be disjoint.");
   if (new Set(selected.map(path => path.toLowerCase())).size !== selected.length)
@@ -258,8 +279,12 @@ export async function directGrants(project: Project, selected: string[], kind: "
     const rel = relative(join(project.root, root), path);
     return rel && !isAbsolute(rel) && rel !== ".." && !rel.startsWith("..\\");
   }));
-  if (!read.length && !write.length) throw new BridgeError("No permitted live files.");
-  return {read: [...new Set([...read,...tree.readOnly])], write: write.map(path => join(project.root,path)), deny: tree.deny, path: tools.length ? tools.join(delimiter) : undefined};
+  const liveWrite = await directWriteGrants(project,write,[...tree.deny,...tree.readOnly]);
+  if (kind === "edit" && !liveWrite.write.length) throw new BridgeError("No writable Direct Mode paths remain beside protected project roots.");
+  const readable = [...new Set([...read,...tree.readOnly,...liveWrite.read])];
+  const readOnly = readable.filter(path => !liveWrite.write.some(target => samePath(target,path)));
+  if (!readOnly.length && !liveWrite.write.length) throw new BridgeError("No permitted live files.");
+  return {read: readOnly, write: liveWrite.write, deny: tree.deny, path: tools.length ? tools.join(delimiter) : undefined};
 }
 
 async function gitIdentity(project: Project): Promise<Identity> {
@@ -505,3 +530,4 @@ export async function readLocalArtifact(project: Project, path: string, offset: 
   return {metadata:{...metadata,mimeType:"application/json",text:text.slice(offset,end),
     offset,nextOffset:end<text.length?end:null,totalCharacters:text.length}};
 }
+

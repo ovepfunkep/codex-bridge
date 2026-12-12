@@ -25,6 +25,9 @@ static class FakeCodex
 
     public static void Main(string[] args)
     {
+        // The framework compiler targets legacy path defaults even on .NET 4.8.
+        AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling", false);
+        AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
         if (args.Length == 1 && args[0] == "--version")
         {
             Console.WriteLine("codex-cli 0-fixture");
@@ -32,6 +35,16 @@ static class FakeCodex
         }
         var home = Environment.GetEnvironmentVariable("CODEX_HOME");
         var authFile = Path.Combine(home, "auth.json");
+        if (Path.GetFileName(home) == "output-probe-home" && Array.IndexOf(args, "app-server") >= 0)
+        {
+            RunOutputProbe(args);
+            return;
+        }
+        if (Path.GetFileName(home) == "command-home" && Array.IndexOf(args, "app-server") >= 0)
+        {
+            RunCheckServer();
+            return;
+        }
         var ivan = home.EndsWith("ivan");
         if (Array.IndexOf(args, "cli_auth_credentials_store=\"file\"") < 0
             || Array.IndexOf(args, "sqlite_home=" + Json.Serialize(home.Replace('\\', '/'))) < 0
@@ -58,6 +71,7 @@ static class FakeCodex
         File.WriteAllText(Path.Combine(home, "app-server-" + Process.GetCurrentProcess().Id + "-" + Guid.NewGuid() + ".fixture"), "");
         var thread = NewThread;
         var previous = false;
+        var reviewPending = false;
         var edit = Array.Exists(args, argument => argument.StartsWith("permissions.bridge.filesystem") && argument.Contains("=\"write\""));
         string line;
         while ((line = Console.ReadLine()) != null)
@@ -80,7 +94,7 @@ static class FakeCodex
                  }, nextCursor = (string)null } });
             }
             else if (method == "account/rateLimits/read") Send(new { id, result = new {
-                ordinaryUsageAllowed = false, accountId = "private-token-fixture",
+                ordinaryUsageAllowed = File.Exists(Path.Combine(home, "quota-available.txt")), accountId = "private-token-fixture",
                 rateLimits = new { limitId = "codex", rateLimitReachedType = "rate_limit_reached", primary = new {
                     usedPercent = email.StartsWith("renewed") ? 37 : ivan ? 100 : 61, windowDurationMins = 300, resetsAt = 1796030000
                 } }
@@ -112,13 +126,24 @@ static class FakeCodex
                 Send(new { id, result = new { reviewThreadId = thread, turn = new { id = Turn } } });
                 var status = Git("status --porcelain --untracked-files=all");
                 if (File.ReadAllText(".git/bridge-context/status.txt").Trim() != status.Trim()) Environment.Exit(6);
-                if (File.Exists("sleep-review.txt")) Thread.Sleep(30000);
+                if (File.Exists("sleep-review.txt"))
+                {
+                    // A pending review must keep processing App Server requests.
+                    reviewPending = true;
+                    continue;
+                }
                 var answer = profile + " " + model + " " + effort + "\n" + target["type"] + "\n" + status
                     + "\n" + Git("diff --no-ext-diff") + "\n" + Git("diff --cached --no-ext-diff");
                 WriteReviewRollout(home, thread, model, effort);
                 Send(new { method = "item/completed", @params = new { threadId = thread, turnId = Turn,
                     item = new { type = "exitedReviewMode", review = answer } } });
                 Send(new { method = "turn/completed", @params = new { threadId = thread, turn = new { id = Turn, status = "completed" } } });
+            }
+            else if (method == "turn/interrupt" && reviewPending && (string)parameters["threadId"] == thread && (string)parameters["turnId"] == Turn)
+            {
+                reviewPending = false;
+                Send(new { id, result = new { } });
+                Send(new { method = "turn/completed", @params = new { threadId = thread, turn = new { id = Turn, status = "interrupted" } } });
             }
             else if (method == "turn/start")
             {
@@ -135,6 +160,73 @@ static class FakeCodex
                     threadId = thread, turnId = Turn, tokenUsage = new { total = Counts(previous ? 2 : 1), last = Counts(1) }
                 } });
                 Send(new { method = "turn/completed", @params = new { threadId = thread, turn = new { id = Turn, status = "completed" } } });
+            }
+        }
+    }
+
+    // Simulates the RPC and checks the requested grant. It does not simulate Windows enforcement.
+    private static void RunOutputProbe(string[] args)
+    {
+        var permissions = Array.Find(args, arg => arg.StartsWith("permissions.bridge.filesystem="));
+        string line;
+        while ((line = Console.ReadLine()) != null)
+        {
+            var message = Json.Deserialize<Dictionary<string, object>>(line);
+            if (!message.ContainsKey("id")) continue;
+            var id = message["id"];
+            switch ((string)message["method"])
+            {
+                case "initialize": Send(new { id, result = new { userAgent = "fixture" } }); break;
+                case "windowsSandbox/readiness": Send(new { id, result = new { status = "ready" } }); break;
+                case "command/exec":
+                    var parameters = (Dictionary<string, object>)message["params"];
+                    var command = (System.Collections.IList)parameters["command"];
+                    var manifest = Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(ExtendedPath((string)command[5])));
+                    var canaries = (System.Collections.IList)manifest["canaries"];
+                    var nonce = (string)manifest["nonce"];
+                    var cwd = (string)parameters["cwd"];
+                    var denied = File.Exists(FixturePath("deny-output-probe.txt")) ||
+                        permissions.Contains(Json.Serialize(cwd.Replace('\\', '/')) + "=\"write\"");
+                    foreach (string canary in canaries)
+                    {
+                        var root = canary.Substring(0, Math.Max(canary.LastIndexOf('\\'), canary.LastIndexOf('/')));
+                        if (!permissions.Contains(Json.Serialize(root.Replace('\\', '/')) + "=\"write\"")) denied = true;
+                        if (!denied) File.WriteAllText(ExtendedPath(canary), nonce);
+                    }
+                    Send(new { id, result = new { exitCode = denied ? 7 : 0 } });
+                    break;
+                default: Send(new { id, error = new { code = -32601, message = "Unexpected output probe method." } }); break;
+            }
+        }
+    }
+
+    private static void RunCheckServer()
+    {
+        string line;
+        while ((line = Console.ReadLine()) != null)
+        {
+            var message = Json.Deserialize<Dictionary<string, object>>(line);
+            if (!message.ContainsKey("id")) continue;
+            var id = message["id"];
+            switch ((string)message["method"])
+            {
+                case "initialize": Send(new { id, result = new { userAgent = "fixture" } }); break;
+                case "windowsSandbox/readiness": Send(new { id, result = new { status = "ready" } }); break;
+                case "command/exec":
+                    var parameters = (Dictionary<string, object>)message["params"];
+                    var command = (System.Collections.IList)parameters["command"];
+                    var cwd = (string)parameters["cwd"];
+                    var valid = command.Count == 10 && (string)command[1] == "node_modules/typescript/bin/tsc"
+                        && (string)command[2] == "--noEmit" && (string)command[3] == "--project" && (string)command[4] == "tsconfig.json"
+                        && (string)command[5] == "--noCheck" && (string)command[6] == "false" && (string)command[7] == "--incremental"
+                        && (string)command[8] == "--tsBuildInfoFile" && ((string)command[9]).EndsWith(".tsbuildinfo");
+                    var appFile = Path.Combine(cwd, "app.ts");
+                    var captured = File.Exists(appFile) && File.ReadAllText(appFile) == "export const value = 2;\n";
+                    Send(new { id, result = new { exitCode = valid && captured ? 0 : 7 } });
+                    break;
+                default:
+                    Send(new { id, error = new { code = -32601, message = "Unexpected fixture command." } });
+                    break;
             }
         }
     }
@@ -176,6 +268,18 @@ static class FakeCodex
                 info = new { total_token_usage = counts, last_token_usage = counts } } }),
             Json.Serialize(new { timestamp, type = "event_msg", payload = new { type = "task_complete", turn_id = turn } })
         });
+    }
+
+    // The pinned Framework runtime also needs extended absolute paths for
+    // Win32 I/O past MAX_PATH. Callers supply fixed fixture-relative names.
+    private static string FixturePath(string relative) {
+        string full = Path.Combine(Environment.CurrentDirectory, relative.Replace('/', '\\'));
+        return ExtendedPath(full);
+    }
+
+    private static string ExtendedPath(string full) {
+        if (full.StartsWith(@"\\?\")) return full;
+        return full.StartsWith(@"\\") ? @"\\?\UNC\" + full.Substring(2) : @"\\?\" + full;
     }
 
     private static void RunExec(string[] args) {
@@ -231,10 +335,93 @@ static class FakeCodex
             Send(new { type = "item.completed", item = new { type = "agent_message", text = "Direct fixture wrote files" } });
             if (prompt.EndsWith("Direct fixture cancel")) Thread.Sleep(30000);
         }
+        if (prompt.EndsWith("Fixture tamper read-only dependency"))
+            File.WriteAllText("reference/cam05/1.0.0/contract/api.h", "int altered;\n");
+        if (prompt.EndsWith("Fixture scoped C++ output") || prompt.EndsWith("Fixture scoped output with stray file")) {
+            File.WriteAllText(FixturePath("ports/cam05-core/core.cpp"), "int scoped_answer() { return 45; }\n");
+            File.WriteAllText(FixturePath("ports/cam05-core/core.hpp"), "int scoped_answer();\n");
+            if (prompt.EndsWith("Fixture scoped output with stray file"))
+                File.WriteAllText(FixturePath("ports/stray.cpp"), "int outside_scope;\n");
+        }
+        if (prompt.EndsWith("Fixture project engineering output")) {
+            File.WriteAllText(FixturePath("vision-lab/ports/cam05-core/core.cpp"), "int project_answer() { return 45; }\n");
+            File.WriteAllText(FixturePath("vision-lab/ports/cam05-core/core.hpp"), "int project_answer();\n");
+            File.WriteAllText(FixturePath("vision-lab/ports/cam05-core/CMakeLists.txt"), "add_library(cam05-core core.cpp)\n");
+            File.WriteAllText(FixturePath("vision-lab/ports/cam05-core/Buildfile"), "build cam05-core\n");
+            File.WriteAllText(FixturePath("engineering/engine.zig"), "pub const answer = 45;\n");
+            File.Delete(FixturePath("engineering/obsolete.variant"));
+        }
+        if (prompt.EndsWith("Fixture protected engineering output")) {
+            File.WriteAllText(FixturePath("vision-lab/reference/cam05/1.0.0/api.hpp"), "int tampered();\n");
+            File.WriteAllText(FixturePath("vision-lab/ports/cam05-core/.env"), "SYNTHETIC=true\n");
+            File.WriteAllBytes(FixturePath("vision-lab/ports/cam05-core/unknown.variant"), new byte[] { 0, 0xff });
+            File.WriteAllText(FixturePath("vision-lab/ports/cam05-core/rejected.variant"),
+                "key=ghp_" + "ABCDEFGHIJKLMNOPQRST\n");
+        }
+        if (prompt.EndsWith("Fixture new native files")) {
+            Directory.CreateDirectory("native/new");
+            File.WriteAllText("native/new/kernel.cxx", "int native_answer() { return 42; }\n");
+            File.WriteAllText("native/new/kernel.hh", "int native_answer();\n");
+        }
         if (prompt.EndsWith("Fixture unseen directory") || prompt.EndsWith("Fixture protected output")) {
             Directory.CreateDirectory("new-feature/tools");
             File.WriteAllText("new-feature/tools/source.py", "print(42)\n");
             if (prompt.EndsWith("Fixture protected output")) File.WriteAllText(".env", "SYNTHETIC_PROTECTED_DATA\n");
+        }
+        if (prompt.EndsWith("Fixture binary checkpoint")) {
+            Directory.CreateDirectory("new-feature");
+            File.WriteAllText("new-feature/diagnostics-archive.mjs", "export const entry = 1;\n");
+            var bytes = new byte[90000];
+            bytes[0] = 255; bytes[1] = 216; bytes[2] = 255;
+            File.WriteAllBytes("new-feature/example.jpg", bytes);
+        }
+        if (prompt.EndsWith("Fixture approved inputs")) {
+            var jpeg = Directory.GetFiles(FixturePath(".bridge-inputs"), "*-capture.jpg");
+            var json = Directory.GetFiles(FixturePath(".bridge-inputs"), "*-case.json");
+            if (jpeg.Length != 1 || json.Length != 1 || File.ReadAllBytes(jpeg[0])[1] != 216 ||
+                File.ReadAllText(json[0]) != "{\"fixture\":42}") Environment.Exit(19);
+            File.WriteAllText("example.txt", "Approved inputs verified\n");
+        }
+        if (prompt.EndsWith("Fixture npm diagnostics") || prompt.EndsWith("Fixture npm directory with source")) {
+            Directory.CreateDirectory(FixturePath("web/.npm-test-cache/_logs"));
+            File.WriteAllText(FixturePath("web/.npm-test-cache/_update-notifier-last-checked"), "");
+            File.WriteAllText(FixturePath("web/.npm-test-cache/_logs/2026-01-01T10_10_10_000Z-debug-0.log"),
+                "0 verbose cli synthetic npm\n1 info using npm@11.0.0\n2 info using node@v24.0.0\n");
+            File.WriteAllText("example.txt", "Intended change\n");
+            if (prompt.EndsWith("Fixture npm directory with source")) File.WriteAllText(FixturePath("web/.npm-test-cache/source.ts"), "export const value = 42;\n");
+        }
+        if (prompt.EndsWith("Fixture task scratch")) {
+            const string cachePrefix = "shell_environment_policy.set.npm_config_cache=";
+            const string tempPrefix = "shell_environment_policy.set.TEMP=";
+            var cache = Json.Deserialize<string>(Array.Find(args, arg => arg.StartsWith(cachePrefix)).Substring(cachePrefix.Length));
+            var temp = Json.Deserialize<string>(Array.Find(args, arg => arg.StartsWith(tempPrefix)).Substring(tempPrefix.Length));
+            Directory.CreateDirectory(cache);
+            File.WriteAllText(Path.Combine(cache, ".private-diagnostics"), "Synthetic temp cache\n");
+            File.WriteAllText(Path.Combine(temp, "compiler.tmp"), "Synthetic compiler output\n");
+            File.WriteAllText("example.txt", "Intended change\n");
+        }
+        if (prompt.Contains("Fixture mailbox:")) {
+            const string prefix = "shell_environment_policy.set.TEMP=";
+            var temp = Json.Deserialize<string>(Array.Find(args, arg => arg.StartsWith(prefix)).Substring(prefix.Length));
+            File.WriteAllText("web/app.ts", "export const value = 2;\n");
+            if (!prompt.EndsWith("Fixture mailbox: none")) {
+                File.WriteAllText(Path.Combine(temp, "bridge-check.request"), "");
+                var result = Path.Combine(temp, "bridge-check.result.json");
+                var ready = false;
+                for (int attempt = 0; attempt < 160; attempt++) {
+                    // Bridge keeps the writable handle open to pin the mailbox file.
+                    using (var stream = new FileStream(result, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    using (var reader = new StreamReader(stream))
+                    {
+                        var receipt = reader.ReadToEnd();
+                        if (receipt.EndsWith("}") && receipt.Contains("\"status\"")) { ready = true; break; }
+                    }
+                    Thread.Sleep(50);
+                }
+                if (!ready) Environment.Exit(23);
+                if (prompt.EndsWith("Fixture mailbox: edit after check"))
+                    File.WriteAllText("web/app.ts", "export const value = 3;\n");
+            }
         }
         if (prompt.EndsWith("Fixture synthetic replay")) {
             Directory.CreateDirectory("feature/fixtures");

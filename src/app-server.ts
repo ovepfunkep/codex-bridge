@@ -1,19 +1,21 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
-import { profileStorageArgs, cli, codexEnvironment, codexSystemEnvironment, env, finishTree, repositoryGitSettings, restrictedSettings, windows } from "./codex.js";
+import { profileStorageArgs, cli, codexEnvironment, codexSystemEnvironment, env, repositoryGitSettings, restrictedSettings } from "./codex.js";
+import { finishTree } from "./process-tree.js";
+import { JobProcess, windowsJobLauncher, type BridgeChild } from "./supervised-process.js";
 import { requireProfileCredentials, type CodexProfile } from "./profiles.js";
 import { verifyServerAccount } from "./account.js";
 import { BridgeError, redact, samePath } from "./projects.js";
 
 type Message = { id?: number | string; method?: string; params?: unknown; result?: unknown; error?: unknown };
-type CommandProcess = { executable: string; home: string; settings: string[] };
+type CommandProcess = { executable?: string; home: string; settings: string[] };
+type ReviewSettings = { git: string; model?: string; reasoningEffort?: string };
 type PendingCall = { method: string; resolve: (value: unknown) => void; reject: (error: Error) => void };
 
 export class AppServer {
-  private child: ChildProcessWithoutNullStreams;
+  private child: BridgeChild;
   private nextId = 1;
   private calls = new Map<number, PendingCall>();
   private buffer = "";
@@ -26,30 +28,36 @@ export class AppServer {
   onLoss?: () => void;
   readonly signal: AbortSignal;
 
-  constructor(cwd: string, write: boolean, signal: AbortSignal, profile: CodexProfile | CommandProcess,
-    review?: { git: string; model?: string; reasoningEffort?: string }) {
-    const commandOnly = "executable" in profile;
+  static async launch(cwd: string, write: boolean, signal: AbortSignal, profile: CodexProfile | CommandProcess,
+    review?: ReviewSettings) {
+    const launch = await windowsJobLauncher();
+    signal.throwIfAborted();
+    return new AppServer(launch, cwd, write, signal, profile, review);
+  }
+
+  private constructor(launch: Awaited<ReturnType<typeof windowsJobLauncher>>, cwd: string, write: boolean, signal: AbortSignal, profile: CodexProfile | CommandProcess,
+    review?: ReviewSettings) {
+    const commandOnly = "settings" in profile;
     this.diagnosticsHome = commandOnly ? profile.home : undefined;
-    const executable = commandOnly ? profile.executable : cli;
-    if ((commandOnly || process.env.CODEX_BRIDGE_CLI) && !isAbsolute(executable)) throw new BridgeError("Invalid Codex executable path.");
+    const executable = commandOnly ? profile.executable ?? cli : cli;
+    if (((commandOnly && profile.executable) || process.env.CODEX_BRIDGE_CLI) && !isAbsolute(executable)) throw new BridgeError("Invalid Codex executable path.");
     const settings = commandOnly ? profile.settings : [...restrictedSettings(cwd, write), ...profileStorageArgs(profile)];
     const environment: NodeJS.ProcessEnv = commandOnly ? { CODEX_HOME: profile.home, ...codexSystemEnvironment(),
-      LOCALAPPDATA: env.LOCALAPPDATA, TEMP: env.TEMP, TMP: env.TMP } : codexEnvironment(profile);
+      LOCALAPPDATA: env.LOCALAPPDATA, TEMP: env.TEMP, TMP: env.TMP,
+      ...(!isAbsolute(executable) && {PATH:env.PATH}) } : codexEnvironment(profile);
     if (review && !commandOnly) {
       settings.push(...repositoryGitSettings(review.git, environment), "-c", "features.skill_search=false");
       if (review.model) settings.push("-c", "review_model=" + JSON.stringify(review.model));
       if (review.reasoningEffort) settings.push("-c", "model_reasoning_effort=" + JSON.stringify(review.reasoningEffort));
     } else settings.push("-c", "features.shell_tool=false");
     this.signal = signal;
-    this.child = spawn(executable, [...settings, "app-server", "--listen", "stdio://"], {
-      cwd, env: environment, stdio: "pipe", detached: !windows, windowsHide: true,
-    });
+    this.child = launch(executable,[...settings,"app-server","--listen","stdio://"],{cwd,env:environment});
     this.child.stdout.setEncoding("utf8").on("data", (data: string) => this.receive(data));
     this.child.stderr.resume();
     this.child.stdin.on("error", () => this.rejectAll());
     this.child.on("error", () => this.rejectAll());
     this.closeResult = new Promise((resolve) => {
-      this.child.once("close", (code) => {
+      this.child.once("close", (code: number | null) => {
         this.closed = true;
         this.rejectAll();
         this.onLoss?.();
@@ -139,13 +147,13 @@ export class AppServer {
     this.write({ id: this.nextId++, method: "turn/interrupt", params: { threadId, turnId } });
   }
 
-  async close(force = false) {
+  async close(force = false, protocolFinished?: () => boolean) {
     this.signal.removeEventListener("abort", this.abortCalls);
     this.child.stdin.end();
     const first = await this.waitForClose(force ? 1200 : 3000);
-    if (first.closed) return { confirmed: true, exitCode: first.code };
-    const stopped = this.child.pid && await finishTree(this.child.pid);
-    if (this.child.exitCode === null && this.child.signalCode === null) this.child.kill("SIGKILL");
+    if (first.closed) return { confirmed: this.child instanceof JobProcess ? this.child.shutdownConfirmed :
+      !force || (first.code === 0 && protocolFinished?.() === true), exitCode: first.code };
+    const stopped = await (this.child instanceof JobProcess ? this.child.stop() : finishTree(this.child));
     const final = await this.waitForClose(4000);
     if (!final.closed) {
       this.child.stdout.destroy();
@@ -170,7 +178,7 @@ export class AppServer {
 
 export async function withAppServer<T>(cwd: string, profile: CodexProfile, operation: (server: AppServer) => Promise<T>) {
   await requireProfileCredentials(profile);
-  const server = new AppServer(cwd, false, AbortSignal.timeout(12_000), profile);
+  const server = await AppServer.launch(cwd, false, AbortSignal.timeout(12_000), profile);
   try {
     await server.initialize();
     return await operation(server);

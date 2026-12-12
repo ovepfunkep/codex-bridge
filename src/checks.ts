@@ -1,18 +1,24 @@
+import { cam05AndroidAbi, cam05Output, cam05ResultPath, cam05Sdk, cam05SourceHash, isCam05Recipe, nativeProjectText } from "./native-source.js";
 import { directGrants } from "./direct-development.js";
-import { validateFreedomMedia } from "./structural-files.js";
+import { captureTaskCheck, type TaskCheckReceipt } from "./task-check.js";
+import { readExactFile, validateFreedomMedia } from "./structural-files.js";
 import { spawn } from "node:child_process";
 import { operationChanged, waitForOperation } from "./operation-wait.js";
+import { cancelCheckRun, CompletionWrites, confirmCheckCleanup, finishCheck, insertCheckRun } from "./operation-stores.js";
+import { log } from "./codex.js";
 import { createHash, randomUUID } from "node:crypto";
 import { npmDependencyPlan } from "./npm-dependencies.js";
-import { provisionDockerDependencies, provisionWindowsDependencies } from "./dependency-cache.js";
+import { checkedSdkInputs, provisionDockerDependencies, provisionWindowsDependencies, sdkInputsForCheck } from "./dependency-cache.js";
 import { constants } from "node:fs";
 import { freemem } from "node:os";
-import { link, lstat, mkdir, open, readFile, readdir, realpath, rm, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, readdir, realpath, rm, unlink, writeFile } from "node:fs/promises";
+import { publishFile } from "./file-publication.js";
 import type { BrowserPreview } from "./browser-preview.js";
 import { junitReport } from "./check-reports.js";
-import { browserRecipe, browserSelection, lastBrowserRun } from "./browser-check.js";
-import { commandExecutor, prepareCommandCheck, recipes as commandRecipes, runCommandCheck, type NativeExecutor } from "./check-command.js";
-import { basename, extname, join } from "node:path";
+import { browserCheckTimeout, browserRecipe, browserSelection, lastBrowserRun } from "./browser-check.js";
+import { readCheckpointBlob, type BlobRef } from "./checkpoint-blobs.js";
+import { checkCam05Kit, commandExecutor, prepareCommandCheck, recipes as commandRecipes, runCommandCheck, type NativeExecutor } from "./check-command.js";
+import { basename, join } from "node:path";
 import type { z } from "zod";
 import { checkWorkspace, database, prepareProjectCheck, readWorkspaceSource, transaction } from "./engineering.js";
 import { gitCommand, gitTarget } from "./git-workflow.js";
@@ -28,6 +34,7 @@ type Selection = z.infer<typeof browserSelection>;
 type Target = ({ projectId: string; checkId: string; expectedHead: string } |
   { workspaceId: string; checkId: string; revision?: number; preview?: BrowserPreview }) & { selection?: Selection; executionMode?: "direct" | "isolated" };
 type Spec = { executionMode?: "direct" | "isolated"; checkId: string; head: string | null; revision: number | null; recipe?: Recipe; enginePath?: string; executorHash?: string;
+  taskId?: string;
   backend?: "app-server" | "docker"; preview?: { screenshots: number }; previewRequest?: BrowserPreview; selection?: Selection;
   profileRunId?: string; profileId?: string; requiresCheckRunIds?: string[]; profileSourceHash?: string };
 type Row = { id: string; project: string; root: string; workspace: string | null; spec: string; state: State;
@@ -38,6 +45,7 @@ type DockerExecutor = { kind: "docker"; executable: string; dockerConfig: string
 type Executor = DockerExecutor | NativeExecutor;
 type Artifact = { name: string; bytes: number; checksum: string; createdAt: string; sourceHash: string; head: string | null };
 const jobs = new Map<string, Promise<void>>();
+const completionWrites = new CompletionWrites();
 const logLimit = 256 * 1024;
 const artifactLimit = 96 * 1024 * 1024;
 const retentionLimit = 16 * 1024 * 1024 * 1024;
@@ -50,6 +58,7 @@ const fileKinds = /\.(?:[cm]?[jt]sx?|kt|kts|java|gradle|properties|toml|xml|json
 const workspaceSourceKinds = /\.(?:[cm]?[jt]sx?|css|scss|jsonc?|html|svg)$/i;
 const binaryKinds = /\.(?:png|jpg|jpeg|webp|gif|ico|woff2?|ttf|otf)$/i;
 const outputPaths: Partial<Record<Recipe, string[]>> = {
+  "bridge-build": ["codex-bridge.mjs"],
   "web-build": ["web.zip"], "browser-tests": ["browser-report.xml", "browser-last-run.json", "browser-diagnostics.zip"],
   "android-debug-build": ["app-debug.apk", "android-app.json"], "android-unit-tests": ["android-report.xml"],
   "android-lint": ["android-lint.xml", "android-lint.html"], "android-instrumented-tests": ["android-report.xml"],
@@ -93,10 +102,32 @@ function alive(pid: number | null) {
   catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
 }
 
-function finish(id: string, status: State, result: object, stdout = "", stderr = "") {
-  database().prepare("UPDATE check_runs SET state=?,finished=?,pid=NULL,result=?,stdout=?,stderr=? WHERE id=?")
-    .run(status, Date.now(), JSON.stringify(result), stdout, stderr, id);
-  operationChanged("check:" + id);
+export function activeCheckCount() {
+  return database().prepare("SELECT pid FROM check_runs WHERE state='running'").all()
+    .filter(({ pid }) => typeof pid === "number" && alive(pid)).length;
+}
+
+function checkFinishWrite({ id, state, pid }: Pick<Row, "id" | "state" | "pid">, status: State, result: object,
+  stdout = "", stderr = "") {
+  const finished = Date.now(), output = JSON.stringify(result);
+  return () => {
+    if (finishCheck(database(), id, { state, pid }, status, finished, output, stdout, stderr)) {
+      operationChanged("check:" + id);
+    }
+  };
+}
+
+function finish(record: Pick<Row, "id" | "state" | "pid">, status: State, result: object, stdout = "", stderr = "") {
+  checkFinishWrite(record, status, result, stdout, stderr)();
+}
+
+async function finishOwned(record: Pick<Row, "id" | "state" | "pid">, status: State, result: object, stdout = "", stderr = "") {
+  try { await completionWrites.persist(record.id, checkFinishWrite(record, status, result, stdout, stderr)); }
+  catch (error) {
+    log("check_state_write_error", record.id);
+    operationChanged("check:" + record.id);
+    throw error;
+  }
 }
 
 function visible(record: Row) {
@@ -111,6 +142,7 @@ function visible(record: Row) {
     timingsMs: lifecycle.timingsMs ?? {},
     cancellationRequested: Boolean(record.cancelled), backend: spec.backend ?? null,
     stage: isQueued(record.state) ? "waiting_for_executor" : lifecycle.stage ?? record.state,
+    ...(record.state === "running" && completionWrites.has(record.id) && { completionPersistencePending: true }),
     progress: liveProgress(record.stdout ?? ""),
     ...(spec.recipe?.startsWith("android-") && { androidStage: androidStage(record.stdout ?? "") }) };
 }
@@ -192,9 +224,10 @@ async function dockerExecutor(project: Project, recipe?: Recipe, cleanupOnly = f
   return { kind: "docker", executable, dockerConfig, imageId, ...(android && { android }) };
 }
 
-async function executorFor(project: Project, recipe: Recipe) {
+async function executorFor(project: Project, recipe: Recipe, signal?: AbortSignal) {
   if (recipe.startsWith("android-") && project.buildRunner?.androidDocker) return dockerExecutor(project, recipe);
-  const command = await commandExecutor(project, recipe);
+  const command = await commandExecutor(project, recipe, signal);
+  if (recipe.startsWith("bridge-") || isCam05Recipe(recipe)) return command;
   return command ?? await dockerExecutor(project, recipe);
 }
 
@@ -207,7 +240,7 @@ async function cleanupContainer(executor: DockerExecutor, id: string) {
 
 function requireBuildPath(path: string, android = false) {
   const compiledAndroidSource = android && /^android\/app\/src\/(?:main|test)\/(?:java|kotlin)\/.+\.(?:kt|java)$/i.test(path);
-  if ((!fileKinds.test(path) && !(android && path === "web/scripts/build-android.ps1")) || /(?:^|\/)(?:node_modules|dist|build|artifacts|private|personal|secrets?|credentials?|archives?|dumps?|training-data)(?:\/|$)/i.test(path)
+  if ((!fileKinds.test(path) && !nativeProjectText(path) && !(android && path === "web/scripts/build-android.ps1")) || /(?:^|\/)(?:node_modules|dist|build|artifacts|private|personal|secrets?|credentials?|archives?|dumps?|training-data)(?:\/|$)/i.test(path)
     || (!compiledAndroidSource && /(?:^|\/)backups?(?:\/|$)/i.test(path))
     || /(?:local\.properties|(?:release|signing)[-.].*properties)$/i.test(path)
     || (android && /(?:^|\/)google-services\.json$/i.test(path))) throw new BridgeError("Build input is outside the input policy: " + path);
@@ -253,6 +286,21 @@ async function approvedInput(project: Project, path: string, android: boolean) {
 
 async function capture(project: Project, workspaceId: string | null, revision: number | null, recipe: Recipe | undefined, allowClosed = false) {
   if (!project.buildRunner) throw new BridgeError("Build input policy was revoked.");
+  if (isCam05Recipe(recipe)) {
+    const pin = project.buildRunner.cam05?.[recipe];
+    if (!pin || workspaceId !== null) throw new BridgeError("CAM05_SOURCE_UNREVIEWED: use the exact reviewed FableShot checkout.");
+    const files = new Map<string, Buffer>();
+    let bytes = 0;
+    for (const path of Object.keys(pin.sourceFiles).sort()) {
+      const data = await approvedInput(project, path, false);
+      if (!data) throw new BridgeError("CAM05_SOURCE_CHANGED: missing reviewed input " + path);
+      if ((bytes += data.length) > inputLimit) throw new BridgeError("Build input exceeds the combined limit.");
+      files.set(path, data);
+    }
+    const checksum = cam05SourceHash(pin.sourceFiles, files);
+    if (!checksum) throw new BridgeError("CAM05_SOURCE_CHANGED: capture differs from the reviewed inputs.");
+    return { files, checksum, observation: checksum, excludedWorkspaceChanges: [] as string[] };
+  }
   const androidDocker = recipe?.startsWith("android-") ? project.buildRunner.androidDocker : undefined;
   const android = recipe?.startsWith("android-") ? androidDocker ?? project.buildRunner.android : undefined;
   const capacitor = androidDocker ? (recipe === "android-debug-build" ? androidDocker.debugMode : androidDocker.testMode) === "capacitor"
@@ -265,7 +313,7 @@ async function capture(project: Project, workspaceId: string | null, revision: n
   const dynamicRoots = [...new Set([...project.buildRunner.workspaceSourceRoots, ...androidRoots, ...packageRoots])];
   const withinDynamicRoots = (path: string) => rootPackage || dynamicRoots.some(root => path.startsWith(root + "/"));
   const withinAndroidRoots = (path: string) => androidRoots.some(root => path.startsWith(root + "/"));
-  const sourceKind = (path: string) => workspaceSourceKinds.test(path) ||
+  const sourceKind = (path: string) => workspaceSourceKinds.test(path) || nativeProjectText(path) ||
     (withinAndroidRoots(path) && fileKinds.test(path)) ||
     (!!project.freedomMode && (binaryKinds.test(path) || /\.(?:toml|xml|ya?ml|webmanifest)$/i.test(path)));
   if ((project.trustedDeveloper || project.freedomMode) && (rootPackage || dynamicRoots.length)) {
@@ -285,6 +333,7 @@ async function capture(project: Project, workspaceId: string | null, revision: n
   const workspaceOnly = new Set<string>();
   const excludedWorkspaceChanges: string[] = [];
   const overlay = new Map<string, { text: string | null; base: string | null }>();
+  const resourceOverlay = new Map<string, {before: BlobRef | null; after: BlobRef | null}>();
   if (workspaceId) {
     const workspace = await checkWorkspace(workspaceId, allowClosed);
     if (workspace.revision !== revision) throw new BridgeError("Workspace revision changed.");
@@ -311,6 +360,23 @@ async function capture(project: Project, workspaceId: string | null, revision: n
       }
       overlay.set(path, { text, base: original });
     }
+    for (const resource of workspace.resources) {
+      const {path, before, after} = resource;
+      if (!paths.has(path)) {
+        if (pathKeys.has(pathKey(path))) throw new BridgeError("Workspace resource paths collide by case: " + path);
+        if (!withinDynamicRoots(path) || !binaryKinds.test(path)) {
+          excludedWorkspaceChanges.push(path);
+          continue;
+        }
+        requireBuildPath(path, Boolean(android));
+        if (before) throw new BridgeError("Workspace resource is missing from the registered build inputs: " + path);
+        paths.add(path);
+        pathKeys.add(pathKey(path));
+      }
+      if (!binaryKinds.test(path) || (after?.bytes ?? 0) > 4 * 1024 * 1024)
+        throw new BridgeError("Workspace resource exceeds the registered build input policy: " + path);
+      resourceOverlay.set(path, resource);
+    }
   }
   if (paths.size > 4000) throw new BridgeError("Build input count exceeds the limit.");
   let bytes = 0;
@@ -328,6 +394,12 @@ async function capture(project: Project, workspaceId: string | null, revision: n
       original = await approvedInput(project, path, Boolean(android));
     }
     const override = overlay.get(path);
+    const resource = resourceOverlay.get(path);
+    if (resource) {
+      if ((original && digest(original)) !== (resource.before?.sha256 ?? null))
+        throw new BridgeError("A project resource changed since the workspace snapshot: " + path);
+      return { path, data: resource.after && await readCheckpointBlob(resource.after), original };
+    }
     if (override && (original?.toString("utf8") ?? null) !== override.base) throw new BridgeError("A project file changed since the workspace snapshot: " + path);
     const data = override === undefined || override.text === override.base ? original : override.text === null ? null : Buffer.from(override.text);
     if (override && override.text !== null && override.text !== override.base) requireSafeText(override.text, path, 4 * 1024 * 1024, project);
@@ -418,7 +490,27 @@ async function collectArtifacts(executor: DockerExecutor, id: string, spec: Spec
   return { artifacts, missingArtifacts: failed };
 }
 
-async function collectCommandArtifact(id: string, source: string, spec: Spec, sourceHash: string) {
+async function collectCommandArtifact(id: string, source: string, spec: Spec, sourceHash: string, executor: NativeExecutor) {
+  if (isCam05Recipe(spec.recipe)) {
+    const name = cam05Output[spec.recipe];
+    const data = await readExactFile(source, cam05ResultPath + "/" + name,
+      spec.recipe === "cam05-windows-x64" ? 8 * 1024 * 1024 : artifactLimit).catch(() => null);
+    if (!data?.length) throw new BridgeError("CAM05_OUTPUT_INVALID: expected a bounded regular CAM-05 artifact.");
+    const report = spec.recipe === "cam05-windows-x64" ? junitReport(data.toString("utf8")) : null;
+    const kit = executor.cam05;
+    const abi = spec.recipe === "cam05-android-arm64" && kit && "exports" in kit ? cam05AndroidAbi(data, kit.exports) : null;
+    if (spec.recipe === "cam05-windows-x64"
+      ? report?.testCounts.tests !== 2 || report.testCounts.pass !== 2 || report.failedTests.length ||
+        [...data.toString("utf8").matchAll(/<testcase\b/g)].length !== 2 || /<skipped\b/i.test(data.toString("utf8"))
+      : !abi) {
+      throw new BridgeError("CAM05_OUTPUT_INVALID: expected two passing CTest cases or the pinned Android ABI.");
+    }
+    const directory = join(folder(id), "artifacts");
+    await mkdir(directory, { mode: 0o700 });
+    await writeFile(join(directory, name), data, { flag: "wx", mode: 0o600 });
+    return { artifacts: [{ name, bytes: data.length, checksum: digest(data), createdAt: new Date().toISOString(), sourceHash, head: spec.head }],
+      missingArtifacts: [], ...(report ?? {}), ...(abi && { androidAbi: abi }) };
+  }
   const name = spec.recipe === "android-unit-tests" ? "android-test-report.zip" : spec.recipe && outputPaths[spec.recipe]?.[0];
   if (!name) return { artifacts: [], missingArtifacts: [] };
   const path = name === "web.zip" ? join(source, "web", "bridge-web.zip") : join(source, "bridge-runtime", "result", name);
@@ -427,7 +519,9 @@ async function collectCommandArtifact(id: string, source: string, spec: Spec, so
     return { artifacts: [], missingArtifacts: [name] };
   }
   const data = await readFile(path);
-  if (data.length !== stat.size || !data.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 3, 4]))) {
+  const expectedFormat = name === "codex-bridge.mjs" ? data.subarray(0,256).toString("utf8").includes("createRequire")
+    : data.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 3, 4]));
+  if (data.length !== stat.size || !expectedFormat) {
     return { artifacts: [], missingArtifacts: [name] };
   }
   const directory = join(folder(id), "artifacts");
@@ -474,16 +568,26 @@ async function androidTestResults(source: string) {
   return reports ? { testCounts, failedTests, partialTestReport: partial, failedTestsTruncated: testCounts.fail + testCounts.errors > failedTests.length } : {};
 }
 
-async function execute(id: string, initial: Project, executor: Executor, timeoutSeconds: number | null, preview: BrowserPreview | undefined) {
+type TaskSource = { contents: Awaited<ReturnType<typeof captureTaskCheck>>; observe: (project: Project) => ReturnType<typeof captureTaskCheck>;
+  signal: AbortSignal; registrationHash: string };
+
+async function execute(id: string, initial: Project, executor: Executor, timeoutSeconds: number | null, preview: BrowserPreview | undefined, taskSource?: TaskSource) {
   const record = row(id), spec: Spec = JSON.parse(record.spec);
-  const cancelled = () => stopping || Boolean(row(id).cancelled);
+  if (record.state !== "running" || record.pid !== process.pid) return;
+  const cancelled = () => stopping || !!taskSource?.signal.aborted || Boolean(row(id).cancelled);
+  const native = isCam05Recipe(spec.recipe);
   let sourceSnapshot: string | undefined;
+  let commandHome: string | undefined;
+  let nativeArtifacts: Artifact[] | undefined;
   let previewRequest: string | undefined;
   let browserRequest: string | undefined;
   let androidRequest: string | undefined;
   let dependencyRequest: string | undefined;
   let owned = false, status: State = "unavailable";
-  let result: Record<string, unknown> = { backend: executor.kind };
+  let result: Record<string, unknown> = { backend: executor.kind,
+    ...(taskSource && { registrationHash: taskSource.registrationHash }),
+    ...(spec.recipe === "bridge-tests" && { testCoverage: "windows_fixture_suite" }),
+    ...(spec.recipe === "bridge-tests-core" && { testCoverage: "git_independent_core" }) };
   let stdout = "", stderr = "";
   const timingsMs: Record<string, number> = {};
   let phaseStarted = performance.now(), phase: string | undefined;
@@ -496,14 +600,15 @@ async function execute(id: string, initial: Project, executor: Executor, timeout
     phaseStarted = performance.now();
     result.timingsMs = timingsMs;
     result.stage = value;
-    database().prepare("UPDATE check_runs SET result=? WHERE id=? AND state='running'").run(JSON.stringify(result), id);
+    database().prepare("UPDATE check_runs SET result=? WHERE id=? AND state='running' AND pid=?")
+      .run(JSON.stringify(result), id, record.pid);
     operationChanged("check:" + id);
   };
   const output = (out: Buffer, err: Buffer, truncated: boolean) => {
     const liveOut = safeLog(out, true), liveErr = safeLog(err, true);
     try {
-      database().prepare("UPDATE check_runs SET stdout=?,stderr=?,result=? WHERE id=? AND state='running'")
-        .run(liveOut, liveErr, JSON.stringify({ ...result, truncated }), id);
+      database().prepare("UPDATE check_runs SET stdout=?,stderr=?,result=? WHERE id=? AND state='running' AND pid=?")
+        .run(liveOut, liveErr, JSON.stringify({ ...result, truncated }), id, record.pid);
     } catch { /* The next flush or terminal update persists the buffered output. */ }
   };
   try {
@@ -533,10 +638,14 @@ async function execute(id: string, initial: Project, executor: Executor, timeout
       const image = await docker(executor, ["image", "inspect", "--format", "{{.Id}}", executor.imageId], 5000, 4096, cancelled);
       if (image.code !== 0 || image.stdout.toString().trim() !== executor.imageId) throw new BridgeError("The registered local build image is unavailable.");
     }
-    const head = await gitTarget(registered);
-    if (head.head !== spec.head) throw new BridgeError("Source HEAD changed before capture.");
+    if (Boolean(spec.taskId) !== Boolean(taskSource)) throw new BridgeError("Task check snapshot is unavailable.");
+    if (!taskSource && (await gitTarget(registered)).head !== spec.head) throw new BridgeError("Source HEAD changed before capture.");
+    if (native && (executor.kind !== "app-server" || executor.cam05?.head !== spec.head ||
+        record.workspace !== null || spec.executionMode === "direct" || taskSource)) {
+      throw new BridgeError("CAM05_SOURCE_UNREVIEWED: use the exact reviewed FableShot checkout.");
+    }
     stage("capturing");
-    const contents = await capture(registered, record.workspace, spec.revision, spec.recipe);
+    const contents = taskSource?.contents ?? await capture(registered, record.workspace, spec.revision, spec.recipe);
     if (spec.profileSourceHash && spec.profileSourceHash !== contents.checksum) {
       throw new BridgeError("Check profile inputs changed after it was queued.");
     }
@@ -561,8 +670,9 @@ async function execute(id: string, initial: Project, executor: Executor, timeout
     if (/[,\r\n]/.test(source)) throw new BridgeError("Invalid snapshot mount path.");
     let dockerImage = executor.kind === "docker" ? executor.imageId : undefined;
     let provisioned: string | undefined;
-    const capturedLock = contents.files.get("web/package-lock.json");
-    if (!direct && registered.buildRunner?.dependencyCache && (executor.kind === "app-server" ? executor.web : !executor.android || executor.android.mode === "capacitor")) {
+    const bridgeCheck = executor.kind === "app-server" && executor.bridge;
+    const capturedLock = contents.files.get(bridgeCheck ? "pnpm-lock.yaml" : "web/package-lock.json");
+    if (!direct && !bridgeCheck && registered.buildRunner?.dependencyCache && (executor.kind === "app-server" ? executor.web : !executor.android || executor.android.mode === "capacitor")) {
       stage("provisioning_dependencies");
       for (const path of [".npmrc", "web/.npmrc"]) {
         const exists = await lstat(join(registered.root, path)).catch((error: NodeJS.ErrnoException) => {
@@ -593,21 +703,41 @@ async function execute(id: string, initial: Project, executor: Executor, timeout
       await prepareCommandCheck(executor, source, capturedLock, cancelled, provisioned);
     }
     const current = await pickProject(record.project, [], true);
-    const runtime = spec.recipe && await executorFor(current, spec.recipe);
+    const runtime = spec.recipe && await executorFor(current, spec.recipe, taskSource?.signal);
     const check = current.directEngineering?.localChecks.find((item) => item.id === spec.checkId);
-    if (!runtime || JSON.stringify(runtime) !== JSON.stringify(executor) || !current.allowTasks || check?.recipe !== spec.recipe ||
+    if ((taskSource && (!runtime || taskCheckHash(current, spec.checkId, runtime) !== taskSource.registrationHash ||
+        !taskCheckPolicy(current, spec.checkId, [...contents.files.keys()]))) ||
+      !runtime || JSON.stringify(runtime) !== JSON.stringify(executor) || !current.allowTasks || check?.recipe !== spec.recipe ||
       !samePath(current.root, registered.root) || JSON.stringify(current.buildRunner) !== JSON.stringify(registered.buildRunner)) {
       throw new BridgeError("Build execution policy was revoked or changed.");
     }
     if (cancelled()) { status = "cancelled"; return; }
+    if (taskSource && (await taskSource.observe(current).catch(() => null))?.checksum !== contents.checksum) {
+      result.sourceChanged = true;
+      throw new BridgeError("Task snapshot changed or became unavailable before execution.");
+    }
+    if (!direct && sdkInputsForCheck(current, spec.checkId).length) stage("verifying_sdk_inputs");
+    const sdk = direct ? [] : await checkedSdkInputs(current, spec.checkId, AbortSignal.timeout(60_000));
+    if (sdk.length) result.sdkInputs = sdk.map(({ id, sha256, bytes }) => ({ id, sha256, bytes }));
+    if (isCam05Recipe(spec.recipe)) {
+      const pin = executor.kind === "app-server" && executor.cam05;
+      if (!pin || sdk.length !== 1 || sdk[0].id !== cam05Sdk[spec.recipe] || sdk[0].sha256 !== pin.archiveSha256)
+        throw new BridgeError("CAM05_SDK_CHANGED: the verified archive differs from the prepared OpenCV registration.");
+      result.nativeInputs = { toolchainSha256: pin.toolchain.sha256, openCvTreeSha256: pin.openCv.sha256, cmakeVersion: pin.cmakeVersion,
+        ...("ndkVersion" in pin ? { ndkVersion: pin.ndkVersion } : { windowsSdkVersion: pin.windowsSdkVersion }) };
+    }
+    if (cancelled()) { status = "cancelled"; return; }
     let run;
     if (executor.kind === "app-server") {
-      result.workerClosed = false;
+      if (!native) result.workerClosed = false;
       const recipe = commandRecipes.find(candidate => candidate === spec.recipe);
       if (!recipe) throw new BridgeError("Unsupported offline check.");
       stage("starting_executor");
-      run = await runCommandCheck(executor, recipe, source, join(folder(id), "command-home"), timeoutSeconds === null ? Infinity : timeoutSeconds * 1000, logLimit,
-        cancelled, output, () => stage("executing"), liveGrants && {grants:liveGrants,inputs:[...contents.files.keys()]});
+      const home = join(folder(id), "command-home");
+      if (native) commandHome = home;
+      run = await runCommandCheck(executor, recipe, source, home, timeoutSeconds === null ? Infinity : timeoutSeconds * 1000, logLimit,
+        cancelled, output, () => stage("executing"), liveGrants && {grants:liveGrants,inputs:[...contents.files.keys()]}, !!taskSource,
+        native ? [] : sdk, native ? () => { result.workerClosed = false; stage("launching_executor"); } : undefined);
       result.workerClosed = run.closed;
       if (!run.closed || run.failure) {
         stdout = safeLog(run.stdout, run.truncated);
@@ -643,6 +773,10 @@ async function execute(id: string, initial: Project, executor: Executor, timeout
         invocation = ["-Command", browserRecipe];
       }
       if (dependencyRequest) requestMount.push("--mount", "type=bind,source=" + dependencyRequest + ",target=/opt/bridge/web-package-lock.sha256,readonly");
+      for (const { id, path, name, variable } of sdk) {
+        const target = "/bridge-sdk/" + id + "/" + name;
+        requestMount.push("--mount", "type=bind,source=" + path + ",target=" + target + ",readonly", "--env", variable + "=" + target);
+      }
       // Cleanup by generated name even if cancellation raced with container creation.
       stage("starting_executor");
       owned = true;
@@ -680,8 +814,20 @@ async function execute(id: string, initial: Project, executor: Executor, timeout
     stdout = safeLog(run.stdout, run.truncated);
     stderr = safeLog(run.stderr, run.truncated);
     status = run.stopped ?? (run.code === 0 ? "completed" : "failed");
-    result = { ...result, exitCode: run.stopped ? null : run.code, truncated: run.truncated, ...diag(stdout, stderr) };
-    if (direct && spec.recipe === "unit-tests" && status === "completed" && !diag(stdout,stderr).testCounts?.tests) {
+    const diagnostics = diag(stdout, stderr);
+    result = { ...result, exitCode: run.stopped ? null : run.code, truncated: run.truncated, ...diagnostics };
+    if (spec.recipe === "bridge-tests" || spec.recipe === "bridge-tests-core") {
+      const counts = diagnostics.testCounts;
+      const skipped = [...stdout.matchAll(/^\s*ok \d+ - (.+?) # SKIP(?: ([^\n]+))?$/gm)];
+      result.skippedTests = skipped.slice(0, 100).map(match => match[1].slice(0, 300));
+      if (status === "completed" && (run.truncated || !counts?.pass || counts.fail !== 0 ||
+          counts.tests !== counts.pass + counts.skipped || skipped.length !== counts.skipped ||
+          skipped.some(match => !match[2]?.startsWith("Optional capability: ")))) {
+        status = "failed";
+        result.reason = "The registered suite returned incomplete TAP evidence or skipped a required test.";
+      }
+    }
+    if (direct && spec.recipe === "unit-tests" && status === "completed" && !diagnostics.testCounts?.tests) {
       status = "failed";
       result.reason = "The live runner did not report any executed tests.";
     }
@@ -694,17 +840,37 @@ async function execute(id: string, initial: Project, executor: Executor, timeout
         /could not connect to the gradle daemon|failed to connect to the gradle daemon/i.test(stderr + "\n" + stdout)) {
       result.reason = "Gradle could not communicate with its local daemon inside the Windows isolation profile.";
     }
+    if (isCam05Recipe(spec.recipe) && executor.kind === "app-server" && executor.cam05 && status === "completed" && !cancelled()) {
+      stage("rechecking_native_inputs");
+      await checkCam05Kit(spec.recipe, executor.cam05, source, cancelled);
+      const final = await pickProject(record.project, [], true);
+      if (!samePath(final.root, current.root) || JSON.stringify(final.buildRunner) !== JSON.stringify(current.buildRunner) ||
+          !final.directEngineering?.localChecks.some(check => check.id === spec.checkId && check.recipe === spec.recipe)) {
+        throw new BridgeError("CAM05_SDK_CHANGED: owner registration changed during execution.");
+      }
+      const latest = await checkedSdkInputs(final, spec.checkId, AbortSignal.timeout(60_000));
+      if (latest.length !== 1 || latest[0].sha256 !== sdk[0].sha256) throw new BridgeError("CAM05_SDK_CHANGED: SDK pin changed during execution.");
+    }
     stage("verifying_source");
-    const observed = await capture(registered, record.workspace, spec.revision, spec.recipe).catch(() => null);
-    const after = await gitTarget(registered).catch(() => null);
-    const sourceChanged = !observed || observed.observation !== contents.observation || after?.head !== spec.head;
-    result = { ...result, sourceChanged, potentiallyStale: sourceChanged, fingerprintScope: direct ? "registered_source_inputs_live_runtime" : (registered.trustedDeveloper || registered.freedomMode) ? "registered_and_dynamic_inputs" : "registered_inputs", backend: executor.kind };
+    const observed = await (taskSource ? taskSource.observe(current) : capture(registered, record.workspace, spec.revision, spec.recipe)).catch(() => null);
+    const sourceChanged = !observed || observed.observation !== contents.observation ||
+      (!taskSource && (await gitTarget(registered).catch(() => null))?.head !== spec.head);
+    result = { ...result, sourceChanged, potentiallyStale: sourceChanged, fingerprintScope: native ? "owner_reviewed_cam05_files"
+      : taskSource ? "task_snapshot" : direct ? "registered_source_inputs_live_runtime" : (registered.trustedDeveloper || registered.freedomMode) ? "registered_and_dynamic_inputs" : "registered_inputs", backend: executor.kind };
+    if ((taskSource || native) && sourceChanged && status === "completed") {
+      status = "failed";
+      if (native) result.reason = "CAM05_SOURCE_CHANGED: source changed before result collection.";
+    }
     stage("collecting");
     if (!direct && (status === "completed" || ((spec.preview || spec.recipe === "browser-tests" || spec.recipe?.startsWith("android-")) && status === "failed")) && !cancelled()) {
       const outputs = executor.kind === "docker"
         ? await collectArtifacts(executor, id, spec, contents.checksum, status === "completed", cancelled)
-        : await collectCommandArtifact(id, source, spec, contents.checksum);
-      result = { ...result, ...outputs };
+        : await collectCommandArtifact(id, source, spec, contents.checksum, executor);
+      if (native) {
+        const { artifacts, ...evidence } = outputs;
+        nativeArtifacts = artifacts;
+        result = { ...result, ...evidence };
+      } else result = { ...result, ...outputs };
       const report = outputs.artifacts.find(artifact => artifact.name === "browser-report.xml" || artifact.name === "android-report.xml");
       if (report) {
         const path = join(folder(id), "artifacts", report.name);
@@ -737,9 +903,9 @@ async function execute(id: string, initial: Project, executor: Executor, timeout
     else if (status === "completed") status = "failed";
     result.reason = error instanceof BridgeError ? error.message : "Build runner preparation or result collection failed.";
     if (error instanceof ContentPolicyError) result.diagnostic = error.diagnostic;
-    if (error instanceof BridgeError) result.errorCode ??= /^(NPM_[A-Z_]+):/.exec(error.message)?.[1];
+    if (error instanceof BridgeError) result.errorCode ??= /^((?:SDK|NPM|BRIDGE_TEST_TOOL|CAM05)_[A-Z_]+):/.exec(error.message)?.[1];
   } finally {
-    stage("cleaning_up");
+    try { stage("cleaning_up"); } catch { /* Continue cleanup and persist the buffered terminal result. */ }
     if (owned && executor.kind === "docker") {
       result.containerCleanupConfirmed = await cleanupContainer(executor, id).catch(() => false);
     }
@@ -749,11 +915,27 @@ async function execute(id: string, initial: Project, executor: Executor, timeout
     if (dependencyRequest && (!owned || result.containerCleanupConfirmed)) await unlink(dependencyRequest).catch(() => {});
     if (sourceSnapshot && (owned ? result.containerCleanupConfirmed : result.workerClosed !== false)) {
       try {
-        if (samePath(sourceSnapshot, join(folder(id), "source"))) await rm(await checkedRoot(sourceSnapshot), { recursive: true });
+        if (samePath(sourceSnapshot, join(folder(id), "source"))) {
+          await rm(await checkedRoot(sourceSnapshot), { recursive: true });
+          if (taskSource || native) result.sourceCleanupConfirmed = true;
+        }
       } catch { /* Retain a snapshot if its identity or cleanup could not be verified. */ }
     }
+    if (commandHome && result.workerClosed !== false) {
+      try { await rm(await checkedRoot(commandHome), { recursive: true }); result.commandHomeCleanupConfirmed = true; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") result.commandHomeCleanupConfirmed = true; }
+    }
     endPhase();
-    finish(id, status, { ...result, stage: status, cleanupPending: result.containerCleanupConfirmed === false }, stdout, stderr);
+    const cleanupPending = result.containerCleanupConfirmed === false ||
+      !!((taskSource || native) && sourceSnapshot && !result.sourceCleanupConfirmed) ||
+      !!(commandHome && !result.commandHomeCleanupConfirmed);
+    if ((taskSource || native) && cleanupPending && status === "completed") status = "failed";
+    if (native && status === "completed" && cancelled()) status = "cancelled";
+    if (nativeArtifacts && isCam05Recipe(spec.recipe)) {
+      if (status === "completed") result.artifacts = nativeArtifacts;
+      else await unlink(join(folder(id), "artifacts", cam05Output[spec.recipe])).catch(() => {});
+    }
+    await finishOwned(record, status, { ...result, stage: status, cleanupPending }, stdout, stderr);
   }
 }
 
@@ -761,6 +943,7 @@ async function allowed(id: string, recover = true) {
   const record = row(id);
   const project = await pickProject(record.project, []);
   if (!samePath(project.root, record.root)) throw new BridgeError("The project root changed.");
+  if (recover && completionWrites.recover(id)) return row(id);
   const previous = record.result ? JSON.parse(record.result) : null;
   const interrupted = record.state === "running" && !alive(record.pid);
   if (!recover) {
@@ -779,10 +962,12 @@ async function allowed(id: string, recover = true) {
         await unlink(join(folder(id), name)).catch(() => {});
       }
     }
-    if (interrupted) finish(id, "unavailable", { ...previous, stage: "unavailable", reason: "Bridge stopped before confirming the result.",
-      ...(spec.backend === "app-server" ? { workerClosed: false } : { containerCleanupConfirmed: cleanup, cleanupPending: !cleanup }) },
+    if (interrupted) finish(record, "unavailable", { ...previous, stage: "unavailable", reason: "Bridge stopped before confirming the result.",
+      ...(spec.backend === "app-server" ? { workerClosed: false, ...(isCam05Recipe(spec.recipe) && { cleanupPending: true }) }
+        : { containerCleanupConfirmed: cleanup, cleanupPending: !cleanup }) },
       record.stdout ?? "", record.stderr ?? "");
-    else if (cleanup) database().prepare("UPDATE check_runs SET result=? WHERE id=?").run(JSON.stringify({ ...previous, containerCleanupConfirmed: true, cleanupPending: false }), id);
+    else if (cleanup) confirmCheckCleanup(database(), id, record,
+      JSON.stringify({ ...previous, containerCleanupConfirmed: true, cleanupPending: false }));
     return row(id);
   }
   return record;
@@ -814,11 +999,12 @@ async function pumpChecks() {
       const spec: Spec = JSON.parse(queued.spec);
       const budget = spec.backend === "docker" && parallelism > 1 ? await dockerBudget(spec, queued.project).catch(() => null) : null;
       const claim = transaction(() => {
-        if (!isQueued(row(queued.id).state)) return false;
+        const current = row(queued.id);
+        if (!isQueued(current.state)) return false;
         const prerequisites = (spec.requiresCheckRunIds ?? []).map(row);
         if (prerequisites.some(record => !isQueued(record.state) && !["running", "completed"].includes(record.state) ||
             (record.state === "completed" && JSON.parse(record.result ?? "{}").sourceChanged !== false))) {
-          finish(queued.id, "unavailable", { reason: "A prerequisite check failed, was cancelled, or became stale." });
+          finish(current, "unavailable", { reason: "A prerequisite check failed, was cancelled, or became stale." });
           return false;
         }
         if (prerequisites.some(record => record.state !== "completed")) return false;
@@ -852,9 +1038,14 @@ async function pumpChecks() {
               (spec.preview && !spec.previewRequest)) {
             throw new BridgeError("The queued executor policy changed. Submit the check again.");
           }
-          await execute(queued.id, project, executor, check.timeoutSeconds, spec.previewRequest);
+          const timeoutSeconds = check.recipe === "browser-tests"
+            ? browserCheckTimeout(check.timeoutSeconds, check.fullBrowserTimeoutSeconds, spec.selection)
+            : check.timeoutSeconds;
+          // Execution owns its terminal write. A storage failure rejects the job.
+          return execute(queued.id, project, executor, timeoutSeconds, spec.previewRequest);
         } catch (error) {
-          finish(queued.id, "unavailable", { stage: "unavailable", reason: error instanceof BridgeError ? error.message : "Queued check could not be started." });
+          await finishOwned({ id: queued.id, state: "running", pid: process.pid }, "unavailable",
+            { stage: "unavailable", reason: error instanceof BridgeError ? error.message : "Queued check could not be started." });
         }
       })();
       jobs.set(queued.id, work);
@@ -871,8 +1062,14 @@ async function planCheck(input: Target) {
   const id = randomUUID();
   if ("workspaceId" in input && input.revision !== undefined && input.revision !== workspace?.revision) throw new BridgeError("Workspace revision changed.");
   const project = workspace?.project ?? await pickProject((input as { projectId: string }).projectId, []);
+  if (project.buildRunner?.privateJvmReplay?.checkId === input.checkId)
+    throw new BridgeError("Private JVM replay has no accepted private runner.");
   const check = project.directEngineering?.localChecks.find(({ id }) => id === input.checkId);
   if (!check) throw new BridgeError("Check is unavailable under local project policy.");
+  if (isCam05Recipe(check.recipe) && (!("expectedHead" in input) || input.executionMode === "direct" ||
+      project.buildRunner?.cam05?.[check.recipe]?.head !== input.expectedHead)) {
+    throw new BridgeError("CAM05_SOURCE_UNREVIEWED: use the exact reviewed FableShot HEAD in Isolated Mode.");
+  }
   const preview = "preview" in input ? input.preview : undefined;
   const previewText = preview && JSON.stringify(preview);
   if (previewText && redact(previewText) !== previewText) throw new BridgeError("Preview values must be synthetic.");
@@ -889,6 +1086,8 @@ async function planCheck(input: Target) {
   const git = advisory?.git ?? await gitTarget(project).catch(() => null);
   const executor = project.allowTasks && check.recipe ? await executorFor(project, check.recipe) : null;
   if (input.executionMode === "direct") {
+    if (sdkInputsForCheck(project, check.id).length)
+      throw new BridgeError("SDK_INPUTS_REQUIRE_ISOLATION: run this registered check in Isolated Mode.");
     if (workspace || executor?.kind !== "app-server" || (check.recipe !== "typecheck" && check.recipe !== "unit-tests"))
       throw new BridgeError("Direct checks require the live project and a registered App Server typecheck or unit-test recipe.");
     await directGrants(project, [], "ask");
@@ -909,8 +1108,14 @@ async function planCheck(input: Target) {
   return { id, project, workspaceId, spec, available, advisory, check };
 }
 
-function enqueue(plans: Awaited<ReturnType<typeof planCheck>>[]) {
+type CheckPlan = Pick<Awaited<ReturnType<typeof planCheck>>, "id" | "project" | "workspaceId" | "spec" | "available">;
+
+function enqueue(plans: CheckPlan[], immediateTask = false) {
   transaction(() => {
+    // Never queue a job whose immutable buffers and cancellation belong to a live turn.
+    // Claim only an idle runner, using the same transaction and reservations as normal checks.
+    if (immediateTask && (stopping || database().prepare("SELECT 1 FROM check_runs WHERE state IN ('queued','queued_v2','running') LIMIT 1").get()))
+      throw new BridgeError("The registered check runner is busy.");
     if (Number(database().prepare("SELECT count(*) AS n FROM check_runs WHERE state IN ('queued','queued_v2','running')").get()?.n) + plans.length > 250) {
       throw new BridgeError("The active check queue is full.");
     }
@@ -928,15 +1133,86 @@ function enqueue(plans: Awaited<ReturnType<typeof planCheck>>[]) {
         throw new BridgeError("A repository operation is active or requires recovery.");
       }
     }
-    const insert = database().prepare(`INSERT INTO check_runs(id,project,root,workspace,spec,state,requested,pid) VALUES(?,?,?,?,?,?,?,?)`);
+    const db = database();
     for (const { id, project, spec, workspaceId, available } of plans) {
-      insert.run(id, project.id, project.root, workspaceId, JSON.stringify(spec), available ? currentQueue : "unavailable", Date.now(), null);
-      if (!available) finish(id, "unavailable", { reason: "A local isolated runner and exact code revision are required." });
+      const state = immediateTask ? "running" : available ? currentQueue : "unavailable";
+      const pid = immediateTask ? process.pid : null;
+      insertCheckRun(db, id, project.id, project.root, workspaceId, JSON.stringify(spec), state, Date.now(), pid);
+      if (immediateTask) db.prepare("UPDATE check_runs SET started=requested WHERE id=?").run(id);
+      if (!available) finish({ id, state, pid }, "unavailable", { reason: "A local isolated runner and exact code revision are required." });
     }
   });
-  if (plans.some(plan => plan.available)) {
+  if (!immediateTask && plans.some(plan => plan.available)) {
     startCheckScheduler();
     void pumpChecks().catch(() => { /* The scheduler retries against the durable queue. */ });
+  }
+}
+
+function taskCheckPolicy(project: Project, checkId: string, paths: string[]) {
+  const runner = project.buildRunner;
+  const check = project.directEngineering?.localChecks.find(item => item.id === checkId);
+  if (!project.trustedDeveloper || !project.allowTasks || !runner?.taskCheckIds?.includes(checkId) ||
+      check?.recipe !== "typecheck" || !runner.appServer || runner.dependencyCache || sdkInputsForCheck(project, checkId).length ||
+      runner.workspaceSourceRoots.length || !runner.inputs.includes("web/package-lock.json") ||
+      !runner.inputs.includes("web/tsconfig.json")) return false;
+  const files = new Set(paths);
+  return paths.length <= 4000 && new Set(paths.map(path => path.toLowerCase())).size === paths.length &&
+    runner.inputs.length === paths.length && runner.inputs.every(path => {
+      requireBuildPath(path);
+      return !binaryKinds.test(path) && files.has(path) && allowsFile(project, path, true);
+    });
+}
+
+function taskCheckHash(project: Project, checkId: string, executor: Executor) {
+  const check = project.directEngineering?.localChecks.find(item => item.id === checkId);
+  return digest(JSON.stringify([project.id, project.root, project.buildRunner, check, executor]));
+}
+
+export async function taskCheckRegistration(project: Project, checkId: string, paths: string[], lockfile?: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  if (!taskCheckPolicy(project, checkId, paths)) return null;
+  if (lockfile !== undefined && digest(lockfile) !== project.buildRunner?.appServer?.lockfileSha256) return null;
+  const executor = await commandExecutor(project, "typecheck", signal);
+  const check = project.directEngineering?.localChecks.find(item => item.id === checkId);
+  return executor && { executor, hash: taskCheckHash(project, checkId, executor), timeoutSeconds: Math.min(check?.timeoutSeconds ?? 120, 120) };
+}
+
+export async function taskCheckSnapshot(project: Project, cwd: string, paths: string[], signal: AbortSignal) {
+  return captureTaskCheck(cwd, paths, path => approvedInput({ ...project, root: cwd }, path, false), signal);
+}
+
+export async function runTaskCheck(taskId: string, project: Project, cwd: string, paths: string[], checkId: string,
+  pinned: { hash: string; timeoutSeconds: number }, parent: AbortSignal): Promise<TaskCheckReceipt> {
+  const { hash: registrationHash, timeoutSeconds: seconds } = pinned;
+  const timeout = AbortSignal.timeout(seconds * 1000);
+  const signal = AbortSignal.any([parent, timeout]);
+  const observe = (policy: Project) => taskCheckSnapshot(policy, cwd, paths, signal);
+  const stopped = (): "cancelled" | "timed_out" | undefined => parent.aborted ? "cancelled" : timeout.aborted ? "timed_out" : undefined;
+  try {
+    const current = await pickProject(project.id, paths, true);
+    const registration = await taskCheckRegistration(current, checkId, paths, undefined, signal);
+    if (!registration || registration.hash !== registrationHash) throw new BridgeError("Task check registration changed.");
+    const { executor } = registration;
+    const contents = await observe(current);
+    signal.throwIfAborted();
+    const id = randomUUID();
+    const spec: Spec = { taskId, checkId, head: null, revision: null, recipe: "typecheck", backend: "app-server",
+      enginePath: executor.executable, executionMode: "isolated" };
+    enqueue([{id, project: current, workspaceId: null, spec, available: true}], true);
+    const job = execute(id, current, executor, seconds, undefined, {contents, observe, signal, registrationHash});
+    jobs.set(id, job);
+    try { await job; } finally { jobs.delete(id); }
+    const record = row(id);
+    const result = JSON.parse(record.result ?? "{}");
+    const status = stopped() ?? (record.state === "timed_out" || record.state === "cancelled" ? record.state :
+      result.sourceChanged ? "stale" : record.state === "completed" && result.sourceChanged === false &&
+      result.checkedSourceHash === contents.checksum && result.exitCode === 0 && result.workerClosed === true ? "passed" :
+      record.state === "failed" ? "failed" : "unavailable");
+    return {checkId, checkRunId:id, sourceHash:contents.checksum, registrationHash, exitCode:result.exitCode ?? null, status};
+  } catch (error) {
+    const status = stopped();
+    if (status) return {checkId, status};
+    throw error;
   }
 }
 
@@ -974,7 +1250,7 @@ export async function runCheckProfile(input: Omit<Extract<Target, { projectId: s
       throw new BridgeError("The profile or one of its check executors is unavailable under local policy.");
     }
     ids.set(checkId, plan.id);
-    const sourceScope = plan.spec.recipe?.startsWith("android-") ? plan.spec.recipe : "web";
+    const sourceScope = isCam05Recipe(plan.spec.recipe) || plan.spec.recipe?.startsWith("android-") ? plan.spec.recipe : "web";
     let sourceHash = sourceHashes.get(sourceScope);
     if (!sourceHash) {
       sourceHash = (await capture(plan.project, plan.workspaceId, plan.spec.revision, plan.spec.recipe)).checksum;
@@ -1046,12 +1322,7 @@ export async function checkLogs(id: string, stream: "stdout" | "stderr", offset:
 
 export async function cancelCheck(id: string) {
   await allowed(id);
-  transaction(() => {
-    if (isQueued(row(id).state)) {
-      database().prepare("UPDATE check_runs SET cancelled=1 WHERE id=?").run(id);
-      finish(id, "cancelled", { stage: "cancelled", reason: "Cancelled before execution." });
-    } else database().prepare("UPDATE check_runs SET cancelled=1 WHERE id=? AND state='running'").run(id);
-  });
+  if (transaction(() => cancelCheckRun(database(), id, Date.now()))) operationChanged("check:" + id);
   return visible(row(id));
 }
 
@@ -1072,11 +1343,11 @@ export async function checkArtifacts(projectId: string, id: string, copy?: { pat
   const data = await readFile(source);
   if (digest(data) !== copy.checksum) throw new BridgeError("Saved artifact changed.");
   const name = "check-" + id + "-" + artifact.name;
-  const temporary = join(root, "pending-" + randomUUID() + extname(artifact.name));
-  await writeFile(temporary, data, { flag: "wx", mode: 0o600 });
-  try { await link(temporary, join(root, name)); }
-  catch { throw new BridgeError("Could not export without overwriting a file."); }
-  finally { await unlink(temporary).catch(() => {}); }
+  try { await publishFile(join(root, name), data, copy.checksum); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new BridgeError("Could not export without overwriting a file.");
+    throw error;
+  }
   return { checkRunId: id, artifact, exportedFile: name };
 }
 

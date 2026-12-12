@@ -6,8 +6,8 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "tsc --noEmit && esbuild src/index.ts --bundle --platform=node --target=node24 --format=esm --define:__filename=import.meta.filename --define:__dirname=import.meta.dirname --banner:js=\"import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\" --outfile=plugins/codex-bridge/dist/index.mjs",
-    "test": "node --test test/stdio.test.mjs test/browser-preview.test.mjs test/dependency-cache.test.mjs"
+    "build": "tsc --noEmit --project tsconfig.json && node checks/build-bridge.mjs",
+    "test": "node --test test/stdio.test.mjs test/browser-preview.test.mjs test/dependency-cache.test.mjs test/task-preflight.test.mjs test/registered-check.test.mjs test/publication.test.mjs test/completion-outbox.test.mjs test/completion-store.test.mjs test/completion-journal.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",

@@ -6,7 +6,7 @@ import { applyStructure, previewStructure, recoverStructure, structureRequest, s
 import { imageProbe } from "./image-probe.js";
 import { applyGitAction, approveGitPush, gitActionStatus, previewGitAction, resolveGitAction } from "./repository-actions.js";
 import { browserPreview } from "./browser-preview.js";
-import { cancelCheck, checkArtifacts, checkLogs, checkProfileStatus, checkResult, checkStatus, previewArtifact, runCheckProfile, runRegisteredCheck, shutdownChecks, startCheckScheduler, waitForCheck, workspaceCheckEvidence } from "./checks.js";
+import { activeCheckCount, cancelCheck, checkArtifacts, checkLogs, checkProfileStatus, checkResult, checkStatus, previewArtifact, runCheckProfile, runRegisteredCheck, shutdownChecks, startCheckScheduler, waitForCheck, workspaceCheckEvidence } from "./checks.js";
 import { buildArtifacts } from "./artifacts.js";
 import { githubRepository, githubRuns } from "./github-actions.js";
 import { applyReleaseDispatch, previewReleaseDispatch, readReleaseDraft, releaseDispatchStatus, releaseRequest, releaseTag } from "./github-release.js";
@@ -15,6 +15,8 @@ import { applyWorkspaceToProject, createProjectCommit, pushProjectOperation, rev
   inspectProjectOperation, listProjectOperations, recoverProjectOperation, materializeWorkspace, preparePatch, prepareDirectProjectPatch, prepareTextEdits, prepareWorkspaceExport, projectChecks, searchCode, workspaceDiff, workspaceInfo, saveWorkspaceExport } from "./engineering.js";
 import { compareUsage } from "./usage.js";
 import { accountLimits, listModels } from "./models.js";
+import { approveTaskInput, inputIds, preflightRequirements, privateReplayRole, removeTaskInput } from "./task-inputs.js";
+import { provisionSdk, sdkInventory } from "./dependency-cache.js";
 import { listProfiles, profileInfo, profilePolicy, profileStatus } from "./profiles.js";
 import { randomUUID, createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, statSync } from "node:fs";
@@ -25,13 +27,14 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import manifest from "../plugins/codex-bridge/plugin.json" with { type: "json" };
 import { isCodexAvailable } from "./codex.js";
-import { BridgeError, BridgeDiagnosticError, ContentPolicyError, configuration, freedomDefaults, isArchivedPath, paths, pickProject, modelName, reasoningEffort, profileId, projectId, projects, projectFileLimit, readText, redact, relativePath, secretDiagnostics, stateRoot, taskId, taskTimeout } from "./projects.js";
+import { BridgeError, BridgeDiagnosticError, ContentPolicyError, configuration, freedomDefaults, isArchivedPath, paths, pickProject, modelName, reasoningEffort, profileId, projectId, projects, projectEngineeringEnabled, projectFileLimit, readText, redact, relativePath, sdkRecipe, secretDiagnostics, stateRoot, taskId, taskTimeout, workspaceWriteEnabled } from "./projects.js";
 import { approve, attachmentActivity, cancel, exportPatch, feedback, prepare, profileUsage, sessionUsage, shutdown, start, prepareCodexImport, activeTaskCount, hasActiveWorkspaceTask, usageSummary,
-  readTaskFile, recoverTaskCheckpoint, recoverDirectTask, taskCheckpointOmissions, taskDiff, taskResult, taskStatus, taskTimeouts, taskUsage, waitForTask, type StartRequestTrace } from "./tasks.js";
+  preflightTask, readTaskFile, recoverTaskCheckpoint, recoverDirectTask, taskCheckpointOmissions, taskDiff, taskForStartRequest, taskResult, taskStatus, taskTimeouts, taskUsage, waitForTask, type StartRequestTrace } from "./tasks.js";
 import { projectGit, projectGitDiff, projectTree, searchDocuments } from "./context.js";
 import { activeSession, attachSession, detachSession, listSessions, runtimeInfo, sessionHistory, sessionInfo, listUsageSessions, ordinarySessionUsage } from "./sessions.js";
 
 import { AccountIdentityError, inspectAccount } from "./account.js";
+import { startWindowsTaskNotifications, testWindowsNotification } from "./completion-outbox.js";
 
 delete process.env.CODEX_BRIDGE_TUNNEL_RUNTIME_KEY;
 
@@ -61,7 +64,14 @@ server.registerTool("probe_mcp_image", {
 const bridgeInfoSchema = z.object({
   bridgeVersion: z.string(),
   codexCliAvailable: z.boolean(),
+  toolSchemaSha256: z.string(),
 });
+
+function serializedContract(contract: { description: string; inputSchema: z.ZodType }) {
+  return { description: contract.description, inputSchema: z.toJSONSchema(contract.inputSchema, { io: "input", unrepresentable: "any" }) };
+}
+const contractHash = (value: object) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+let registryHash: string | undefined;
 
 contracts.set("get_bridge_info", { description: "Read the bridge version and whether the local Codex CLI responds to --version.", inputSchema: noArguments });
 server.registerTool("get_bridge_info", {
@@ -73,6 +83,7 @@ server.registerTool("get_bridge_info", {
   const info = {
     bridgeVersion: manifest.version,
     codexCliAvailable: await isCodexAvailable(),
+    toolSchemaSha256: registryHash ??= contractHash([...contracts].map(([name, contract]) => [name, serializedContract(contract)])),
   };
   return {
     content: [{ type: "text", text: JSON.stringify(info) }],
@@ -96,12 +107,18 @@ const workspace = z.strictObject({ workspaceId: taskId });
 const directRead = projectInput.extend({ workspaceId: taskId.optional() });
 const engineering = target.optional();
 const selectionFiles = z.array(relativePath).min(1);
-const workspaceScope = z.union([z.literal("project"), z.array(relativePath).min(1)]).optional();
+const workspaceScope = z.union([z.literal("project"), z.array(relativePath).min(1)])
+  .describe("Freedom Mode project selection. Use project for Git inventory or select existing directories and files. For a workspace revision, use engineering with optional files.")
+  .optional();
 const request = projectInput.extend({ executionMode: executionModeOption, files: selectionFiles.optional(), scope: workspaceScope, engineering,
   promptFile: relativePath.optional(), prompt: z.string().trim().min(1).max(128 * 1024).default("Follow the selected specification."), attachmentId: taskId.optional(), ...profileSelector, ...execution });
-const startRequest = request.partial().extend({ taskId: taskId.optional(), idempotencyKey: taskId.optional(), prompt: z.string().trim().min(1).max(128 * 1024).optional() }).refine((input) =>
-  input.taskId ? Object.keys(input).length === 1 : !!(input.projectId && (input.files || input.scope || input.engineering || input.executionMode === "direct") && (input.prompt || input.promptFile) && (!input.idempotencyKey || input.executionMode === "direct")),
-  "Supply taskId alone, or select the project, content and instructions. An idempotency key is supported for Direct Mode.");
+const preflightOptions = { inputIds: inputIds.optional(), requirements: preflightRequirements.optional() };
+const outputRoots = z.array(relativePath).min(1).max(16)
+  .describe("Isolated edit only. Literal project-relative directories within owner policy. May be new. For project engineering, existing ordinary directories selected in scope can also supply these grants.").optional();
+const startRequest = request.partial().extend({ ...preflightOptions, outputRoots, taskId: taskId.optional(), idempotencyKey: taskId.optional(), prompt: z.string().trim().min(1).max(128 * 1024).optional() }).refine((input) =>
+  input.taskId ? Object.keys(input).length === 1 : !!(input.projectId && (input.prompt || input.promptFile) &&
+    (!input.outputRoots || (input.executionMode !== "direct" && !input.attachmentId))),
+  "Supply taskId alone, or select the project and instructions.");
 const taskAction = { readOnlyHint: false, destructiveHint: false, openWorldHint: true, idempotentHint: false };
 
 function writeToolJournal(filename: string, entry: object) {
@@ -164,7 +181,8 @@ tool("get_project_context", "List files this project owner made available. Files
     const project = await pickProject(projectId, []);
     const active = (path: string) => !isArchivedPath(project, path);
     return { projectId, label: project.label, files: project.files.filter(active), readOnlyFiles: project.readOnlyFiles.filter(active),
-      readRoots: project.readRoots.filter(active), allowTasks: project.allowTasks,
+      readOnlyRoots: project.readOnlyRoots.filter(active), isolatedOutputRoots: project.isolatedOutputRoots.filter(active),
+      readRoots: project.readRoots.filter(active), allowTasks: project.allowTasks, projectEngineering: projectEngineeringEnabled(project),
       workflowBranch: project.workflow?.branch ?? null, pushConfigured: Boolean(project.workflow?.pushRemote) };
   });
 tool("read_project_files", "Read selected project-relative UTF-8 files from the owner's allowlist.", filesInput, readOnly,
@@ -325,9 +343,13 @@ tool("describe_bridge_tool", "Return the registered JSON Schema and examples for
         reason: "Correct the example", changes: [{ path: "README.md", content: "# Project\n" }] }],
       start_review: [{ projectId: "fableshot", reviewTarget: { type: "uncommitted" } }],
       wait_for_check: [{ checkRunId: id, timeoutMs: 15000 }],
+      get_sdk_inventory: [{ projectId: "fableshot", checkId: "android-debug" }],
+      preflight_task: [{ projectId: "demo", scope: ["src"], outputRoots: ["src"] },
+        { projectId: "demo", engineering: { workspaceId: id, baseRevision: 2 } }],
+      get_task_by_request: [{ idempotencyKey: id }],
     };
-    return { name, description: contract.description, inputSchema: z.toJSONSchema(contract.inputSchema, { io: "input", unrepresentable: "any" }),
-      examples: examples[name] ?? [] };
+    const schema = serializedContract(contract);
+    return { name, bridgeVersion: manifest.version, schemaSha256: contractHash(schema), ...schema, examples: examples[name] ?? [] };
   });
 const waitTimeout = z.number().int().min(0).max(maxWaitMs).default(maxWaitMs);
 const checkRunInput = z.strictObject({ checkRunId: taskId });
@@ -402,19 +424,33 @@ tool("start_review", "Run native Codex Review in a read-only Trusted Developer s
   taskAction, (input) => input.taskId ? start(input.taskId) :
     prepare(input.projectId!, [], "Review the supplied snapshot.", "review", undefined, input.profileId,
       { model: input.model, reasoningEffort: input.reasoningEffort }, "agent", undefined, input.reviewTarget!, input.timeoutSeconds, undefined, undefined, input.executionMode));
-tool("start_task", "Start a policy-authorized edit. For safe retry in Direct Mode, supply a UUID idempotencyKey and reuse it with the same arguments. If queued, retry with only taskId.",
-  startRequest, taskAction, (input, _signal, trace) => {
+tool("get_sdk_inventory", "Verify pinned SDK inputs for isolated registered checks. Missing or damaged packages require local provisioning.",
+  projectInput.extend({ checkId: projectId.optional() }), readOnly,
+  async ({ projectId, checkId }, signal) => sdkInventory(await pickProject(projectId, []), checkId, signal));
+tool("preflight_task", "Check the isolated snapshot, requested output roots and account without starting a model turn. Defaults to edit. Use kind ask for a read-only question.",
+  projectInput.extend({ files: selectionFiles.optional(), scope: workspaceScope, engineering, outputRoots, kind: z.enum(["edit","ask"]).optional(), ...profileSelector,
+    model: modelName.optional(), reasoningEffort: reasoningEffort.optional(), ...preflightOptions }), readOnly,
+  ({projectId,files,scope,engineering,profileId,model,reasoningEffort,inputIds,requirements,outputRoots,kind}, signal) =>
+    preflightTask(projectId,files ?? [],profileId,{model,reasoningEffort},inputIds ?? [],requirements ?? {files:[],tools:[]},
+      engineering && {id:engineering.workspaceId,revision:engineering.baseRevision},scope,outputRoots,kind,true,signal));
+tool("start_task", "Start a policy-authorized edit. Declare outputRoots for isolated additions. Use a UUID idempotencyKey and reuse the same arguments on retry. After reconnect, use get_task_by_request to look up that key. To start a queued request, pass only its taskId.",
+  startRequest, taskAction, (input, signal, trace) => {
     if (input.taskId) return start(input.taskId,trace);
     trace.stage = "request_validation";
-    const {idempotencyKey,...payload}=input;
+    const {idempotencyKey,inputIds,requirements,outputRoots,...payload}=input;
     if (idempotencyKey) {
       trace.key=idempotencyKey.toLowerCase();
-      trace.payloadHash=createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+      // Preserve hashes written by older Direct Mode clients.
+      trace.payloadHash = input.executionMode === "direct" && !inputIds && !requirements
+        ? contractHash(payload) : contractHash({ payload, inputIds, requirements, outputRoots });
     }
     const { projectId, files, prompt, attachmentId, profileId, model, reasoningEffort, engineering, timeoutSeconds, scope, promptFile, executionMode } = request.parse(payload);
     return prepare(projectId, files ?? [], prompt, "edit", attachmentId, profileId, { model, reasoningEffort }, "agent",
-      engineering && { id: engineering.workspaceId, revision: engineering.baseRevision }, undefined, timeoutSeconds, scope, promptFile, executionMode,trace);
+      engineering && { id: engineering.workspaceId, revision: engineering.baseRevision }, undefined, timeoutSeconds, scope, promptFile, executionMode,trace,
+      inputIds, requirements, outputRoots, signal);
   });
+tool("get_task_by_request", "Find the persisted task for a saved start_task idempotency key. This lookup never starts a model turn.",
+  z.strictObject({ idempotencyKey: taskId }), readOnly, ({ idempotencyKey }) => taskForStartRequest(idempotencyKey));
 tool("get_task_status", "Read the current state and latest observed Codex event.", lookupInput, readOnly,
   ({ taskId }) => taskStatus(taskId));
 tool("wait_for_task", "Wait up to 15 seconds for an existing task, then return its result or current status. This never starts a model turn.",
@@ -429,7 +465,7 @@ tool("get_diff", "Page through a saved task diff. Set path for a file diff. Use 
 tool("get_task_checkpoint_omissions", "List omitted paths and recovery diagnostics for a saved checkpoint.",
   lookupInput.extend({ offset: z.number().int().min(0).default(0), limit: z.number().int().min(1).max(100).default(50) }), readOnly,
   ({taskId, offset, limit}) => taskCheckpointOmissions(taskId, offset, limit));
-tool("read_task_file", "Read a changed file from a saved task checkpoint, using nextOffset and sha256 for additional pages.",
+tool("read_task_file", "Read changed text or base64 resource pages from a saved task checkpoint. Use nextOffset and sha256 for additional pages.",
   lookupInput.extend({ ...taskPage, path: relativePath }), readOnly,
   ({ taskId, path, offset, limit, expectedHash }) => readTaskFile(taskId, path, offset, limit, expectedHash));
 tool("send_feedback", "Continue a Codex session, or use new_session to restore an exact saved checkpoint into a new isolated checkout.",
@@ -519,7 +555,7 @@ tool("get_project_capabilities", "Read enabled project scopes, Git configuration
     const operations = (await listProjectOperations(projectId, 40, 0)).operations.filter((item) => ["applying", "reverting", "recovery_required", "commit_index_recovery"].includes(String(item.state)));
     const active = (path: string) => !isArchivedPath(project, path);
     return { bridgeVersion: manifest.version, projectId, readRoots: project.readRoots.filter(active), readOnlyFiles: project.readOnlyFiles.filter(active),
-      freedomMode: project.freedomMode ?? null, workspaceWrite: project.allowTasks && !!project.directEngineering, trustedDeveloper: project.trustedDeveloper, workflowBranch: project.workflow?.branch ?? null,
+      freedomMode: project.freedomMode ?? null, workspaceWrite: workspaceWriteEnabled(project), trustedDeveloper: project.trustedDeveloper, workflowBranch: project.workflow?.branch ?? null,
       commitConfigured: !!project.workflow, pushConfigured: !!project.workflow?.pushRemote,
       pushRequiresExplicitInstruction: true, ci: githubRepository(project) ? "github_read_by_sha_and_external_connector" : "not_configured", codexCliAvailable: await isCodexAvailable(),
       taskTimeoutSeconds: await taskTimeouts(), waitMaxMs: 15000,
@@ -636,7 +672,39 @@ tool("get_usage_summary", "Aggregate bounded completed Bridge work by UTC day, p
   profileInput.extend({ days: z.number().int().min(1).max(90).default(14) }), readOnly,
   ({ profileId, days }) => usageSummary(profileId, days));
 
-if (process.argv[2] === "release-interrupted-direct-project") {
+if (process.argv[2] === "maintenance-probe" && process.argv.length === 3) {
+  console.log(JSON.stringify({ bridgeVersion: manifest.version }));
+} else if (process.argv[2] === "test-windows-notification") {
+  if (!process.stdin.isTTY || process.argv.length !== 4 || !(await testWindowsNotification(process.argv[3]))) {
+    process.stderr.write("Sound test unavailable. Use an interactive Windows terminal and choose success, failure, quota or intervention.\n");
+    process.exitCode = 1;
+  } else console.log("Windows sound requested.");
+} else if (process.argv[2] === "provision-sdk") {
+  try {
+    if (!process.stdin.isTTY || process.argv.length !== 4) throw new BridgeError("Use provision-sdk <recipe-id> in the local owner terminal.");
+    console.log(JSON.stringify(await provisionSdk(sdkRecipe.parse(process.argv[3]))));
+  } catch (error) {
+    process.stderr.write((error instanceof BridgeError ? error.message : "SDK provisioning failed. Check the recipe ID, official source and local network access.") + "\n");
+    process.exitCode = 1;
+  }
+} else if (["approve-task-input", "remove-task-input"].includes(process.argv[2])) {
+  const privateApproval = process.argv[2] === "approve-task-input" && process.argv.length > 5;
+  try {
+    if (!process.stdin.isTTY) throw new BridgeError("Use the local owner terminal.");
+    if (privateApproval && (process.argv[5] !== "--private-replay-role" || process.argv.length !== 7))
+      throw new BridgeError("Invalid input approval options.");
+    if (process.argv[2] === "approve-task-input")
+      console.log(JSON.stringify(await approveTaskInput(projectId.parse(process.argv[3]), process.argv[4],
+        privateApproval ? privateReplayRole.parse(process.argv[6]) : undefined)));
+    else {
+      await removeTaskInput(taskId.parse(process.argv[3]));
+      console.log("Input approval removed.");
+    }
+  } catch (error) {
+    process.stderr.write((!privateApproval && error instanceof BridgeError ? redact(error.message) : "Input approval could not be changed.") + "\n");
+    process.exitCode = 1;
+  }
+} else if (process.argv[2] === "release-interrupted-direct-project") {
   try {
     if (!process.stdin.isTTY || process.argv[4] !== "--confirmed-workers-stopped")
       throw new BridgeError("Use a local terminal and confirm that all workers from this task have stopped.");
@@ -681,7 +749,8 @@ if (process.argv[2] === "release-interrupted-direct-project") {
     process.exitCode = 1;
   }
 } else if (process.argv[2] === "active-tasks") {
-  console.log(activeTaskCount());
+  // The existing tunnel launcher expects one count before recycling its worker.
+  console.log(activeTaskCount() + activeCheckCount());
 } else if (["approve", "export-patch", "approve-patch", "export-workspace", "materialize-workspace"].includes(process.argv[2])) {
   try {
     const id = taskId.parse(process.argv[3]);
@@ -703,11 +772,13 @@ if (process.argv[2] === "release-interrupted-direct-project") {
 } else {
   await server.connect(new StdioServerTransport());
   startCheckScheduler();
+  const stopNotifications = startWindowsTaskNotifications(stateRoot, async () => (await configuration()).projects.map(project => project.id));
   let stopping = false;
   async function stop() {
     if (stopping) return;
     stopping = true;
     await Promise.all([shutdown(), shutdownChecks()]);
+    stopNotifications();
     await server.close();
     process.stdin.pause();
   }

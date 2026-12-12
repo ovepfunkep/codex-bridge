@@ -1,5 +1,6 @@
-import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
-import { link, lstat, readFile, unlink, writeFile } from "node:fs/promises";
+import { createHash, createHmac, randomBytes } from "node:crypto";
+import { publishFile } from "./file-publication.js";
+import { readPhysicalFile } from "./structural-files.js";
 import { join } from "node:path";
 import { z } from "zod";
 import { readFileSync } from "node:fs";
@@ -9,25 +10,18 @@ import { BridgeError, checkedRoot, stateRoot } from "./projects.js";
 
 async function identityKey() {
   const path = join(await checkedRoot(stateRoot), "account-identity.key");
-  const existing = await lstat(path).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return null;
-    throw error;
-  });
-  if (!existing) {
-    const temporary = path + "." + randomUUID();
-    await writeFile(temporary, randomBytes(32), { flag: "wx", mode: 0o600 });
+  let key: Buffer;
+  try { key = await readPhysicalFile(path, 32, "account identity key"); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    const candidate = randomBytes(32);
     try {
-      // Publish a complete key without replacing a key created by another Bridge process.
-      await link(temporary, path);
+      await publishFile(path, candidate, createHash("sha256").update(candidate).digest("hex"));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    } finally {
-      await unlink(temporary);
     }
+    key = await readPhysicalFile(path, 32, "account identity key");
   }
-  const stat = existing ?? await lstat(path);
-  if (!stat.isFile() || stat.size !== 32) throw new BridgeError("Codex account identity key is unavailable.");
-  const key = await readFile(path);
   if (key.length !== 32) throw new BridgeError("Codex account identity key is unavailable.");
   return key;
 }

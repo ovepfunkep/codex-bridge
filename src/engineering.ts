@@ -1,22 +1,31 @@
 import { createHash, randomUUID } from "node:crypto";
-import { linkSync, mkdirSync } from "node:fs";
-import { copyFile, lstat, mkdir, open, rename, unlink, writeFile } from "node:fs/promises";
+import { mkdirSync } from "node:fs";
+import { publishFile } from "./file-publication.js";
+import { copyFile, lstat, mkdir, open, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, extname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline/promises";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { openEngineeringStore, storeTransaction } from "./operation-stores.js";
 import { z } from "zod";
+import { isCam05Recipe } from "./native-source.js";
+import { privateJvmRecipe, privateReplayTimeoutSeconds } from "./jvm-replay.js";
 import { gitRead, inventory } from "./context.js";
 import { gitCommand, gitTarget, oidPattern, requireGitWrite } from "./git-workflow.js";
-import { allowsFile, BridgeError, BridgeDiagnosticError, checkedDirectory, configuration, pickProject, projectFileLimit, readText, redact, requireSafeText, safePath, samePath, secretDiagnostics, stateRoot, workspaceExportRoot, writeFiles, type Project } from "./projects.js";
+import { checkpointBlobLimit, readCheckpointBlob, type BlobRef } from "./checkpoint-blobs.js";
+import { binaryAllowed, engineeringResourceAllowed, readExactFile, sha, validateFreedomMedia } from "./structural-files.js";
+import { verifyEngineeringPaths, verifyIsolatedChange, verifyIsolatedOutputPaths, type IsolatedWritePlan } from "./isolated-dependencies.js";
+import { allowsEngineeringFile, allowsEngineeringSnapshotFile, BridgeError, BridgeDiagnosticError, checkedDirectory, configuration, engineeringReadOnlyFile, isArchivedPath, isProjectReadOnlyFile, isProjectReadOnlyRoot, ordinaryEngineeringPath, pickProject, projectEngineeringEnabled, projectFileLimit, readText, redact, requireSafeText, safePath, samePath, secretDiagnostics, stateRoot, workspaceExportRoot, workspaceFileOperationAllowed, workspaceWriteEnabled, writeFiles, type Project } from "./projects.js";
 
 type Snapshot = [string, string | null][];
 type Change = { path: string; content: string | null };
 type Workspace = { id: string; project: string; root: string; revision: number; created: number; updated: number; closed: number | null; head: string | null };
 type Patch = { id: string; workspace: string; revision: number; payload: string; checksum: string; expires: number; approved: number | null; applied: number | null };
-type PatchInput = { description: string; reason: string; changes: Change[]; sourceTaskId?: string; projectHead?: string };
+type ResourceChange = { path: string; before: BlobRef | null; after: BlobRef | null };
+type PatchInput = { description: string; reason: string; changes: Change[]; resources?: ResourceChange[]; sourceTaskId?: string; projectHead?: string;
+  isolatedWritePlan?: IsolatedWritePlan };
 const maxSnapshot = 512 * 1024;
 const maxPreview = 96 * 1024;
-const policyAuthorization = "local_project_policy";
+const policyAuthorization = ["local", "project", "policy"].join("_");
 const expiresIn = 30 * 60_000;
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const lines = (value: string) => value ? value.replace(/\r?\n$/, "").split(/\r?\n/) : [];
@@ -25,60 +34,11 @@ let db: DatabaseSync;
 export function database() {
   if (db) return db;
   mkdirSync(stateRoot, { recursive: true, mode: 0o700 });
-  const connection = new DatabaseSync(join(stateRoot, "engineering.sqlite"), { timeout: 3000 });
-  connection.exec(`
-    PRAGMA foreign_keys=ON;
-    CREATE TABLE IF NOT EXISTS direct_reservations(root TEXT PRIMARY KEY COLLATE NOCASE, task TEXT UNIQUE NOT NULL, owner INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS direct_journals(task TEXT PRIMARY KEY, root TEXT NOT NULL, baseline TEXT NOT NULL, receipt TEXT, restored INTEGER);
-    CREATE TABLE IF NOT EXISTS workspaces(id TEXT PRIMARY KEY, project TEXT, root TEXT, revision INTEGER,
-      created INTEGER, updated INTEGER, closed INTEGER, head TEXT);
-    CREATE TABLE IF NOT EXISTS revisions(workspace TEXT REFERENCES workspaces(id), revision INTEGER,
-      files TEXT, actor TEXT, created INTEGER, task TEXT, PRIMARY KEY(workspace, revision));
-    CREATE TABLE IF NOT EXISTS patches(id TEXT PRIMARY KEY, workspace TEXT REFERENCES workspaces(id),
-      revision INTEGER, payload TEXT, checksum TEXT, expires INTEGER, approved INTEGER, applied INTEGER);
-    CREATE TABLE IF NOT EXISTS engineering_events(sequence INTEGER PRIMARY KEY, workspace TEXT REFERENCES workspaces(id),
-      revision INTEGER, event TEXT, authorization TEXT, reference TEXT, checksum TEXT, created INTEGER);
-    CREATE TABLE IF NOT EXISTS project_operations(id TEXT PRIMARY KEY, workspace TEXT REFERENCES workspaces(id), root TEXT,
-      revision INTEGER, checksum TEXT, base TEXT, edited TEXT, head TEXT, branch TEXT, description TEXT, dirty TEXT,
-      state TEXT, pid INTEGER, commit_id TEXT, updated INTEGER);
-    CREATE TABLE IF NOT EXISTS recovered_project_bytes(operation TEXT PRIMARY KEY REFERENCES project_operations(id), data TEXT, digest TEXT);
-    CREATE TABLE IF NOT EXISTS check_runs(id TEXT PRIMARY KEY, project TEXT, root TEXT, workspace TEXT, spec TEXT,
-      state TEXT, requested INTEGER, started INTEGER, finished INTEGER, pid INTEGER, cancelled INTEGER DEFAULT 0,
-      result TEXT, stdout TEXT, stderr TEXT);
-    CREATE TABLE IF NOT EXISTS git_actions(id TEXT PRIMARY KEY, project TEXT NOT NULL, root TEXT NOT NULL,
-      plan TEXT NOT NULL, checksum TEXT NOT NULL, state TEXT NOT NULL, pid INTEGER,
-      expires INTEGER NOT NULL, updated INTEGER NOT NULL, result TEXT);
-    CREATE TABLE IF NOT EXISTS handoffs(task TEXT PRIMARY KEY, workspace TEXT REFERENCES workspaces(id), revision INTEGER);
-    CREATE TABLE IF NOT EXISTS structural_operations(id TEXT PRIMARY KEY, project TEXT NOT NULL, root TEXT NOT NULL,
-      checksum TEXT NOT NULL, plan TEXT NOT NULL, state TEXT NOT NULL, pid INTEGER, created INTEGER NOT NULL, result TEXT);
-    CREATE TABLE IF NOT EXISTS structural_events(sequence INTEGER PRIMARY KEY, operation TEXT NOT NULL, state TEXT NOT NULL, created INTEGER NOT NULL, authorization TEXT);
-  `);
-  if (!connection.prepare("PRAGMA table_info(structural_events)").all().some(column => column.name === "authorization")) {
-    connection.exec("BEGIN IMMEDIATE");
-    try {
-      if (!connection.prepare("PRAGMA table_info(structural_events)").all().some(column => column.name === "authorization")) {
-        connection.exec("ALTER TABLE structural_events ADD COLUMN authorization TEXT");
-      }
-      connection.exec("COMMIT");
-    } catch (error) {
-      connection.exec("ROLLBACK");
-      throw error;
-    }
-  }
-  return db = connection;
+  return db = openEngineeringStore(join(stateRoot, "engineering.sqlite"));
 }
 
 export function transaction<T>(operation: () => T): T {
-  const connection = database();
-  connection.exec("BEGIN IMMEDIATE");
-  try {
-    const result = operation();
-    connection.exec("COMMIT");
-    return result;
-  } catch (error) {
-    connection.exec("ROLLBACK");
-    throw error;
-  }
+  return storeTransaction(database(), operation);
 }
 
 function audit(workspace: string, revision: number, event: string, reference: string | null = null, checksum: string | null = null) {
@@ -98,13 +58,54 @@ function snapshot(id: string, revision: number): Snapshot {
   return JSON.parse(record.files);
 }
 
+function workspaceResources(id: string, revision: number): ResourceChange[] {
+  return database().prepare(`SELECT r.path,r.baseline,r.content FROM workspace_resource_revisions r
+    WHERE r.workspace=? AND r.revision=(SELECT MAX(v.revision) FROM workspace_resource_revisions v
+      WHERE v.workspace=r.workspace AND v.path=r.path AND v.revision<=?) ORDER BY r.path`).all(id, revision).map(record => ({
+    path: String(record.path), before: JSON.parse(String(record.baseline)), after: JSON.parse(String(record.content)),
+  }));
+}
+
+function resourceMetadata(resources: ResourceChange[]) {
+  return resources.map(({path,before,after}) => ({
+    path, binary: true, change: before === null ? "created" : after === null ? "deleted" : "modified",
+    beforeSha256: before?.sha256 ?? null, afterSha256: after?.sha256 ?? null,
+    beforeBytes: before?.bytes ?? null, afterBytes: after?.bytes ?? null,
+  }));
+}
+
+function changedResources(id: string, revision: number) {
+  return workspaceResources(id, revision).filter(change => change.before?.sha256 !== change.after?.sha256);
+}
+
+// The journal can also refer to binary bytes. NUL is forbidden in text snapshots.
+const resourceTag = "\0bridge-resource:";
+function journalResource(ref: BlobRef | null) {
+  return ref === null ? null : resourceTag + JSON.stringify(ref);
+}
+function journalRef(value: string | null | undefined): BlobRef | null {
+  return value?.startsWith(resourceTag) ? JSON.parse(value.slice(resourceTag.length)) : null;
+}
+
+function operationDiff(before: Snapshot, after: Snapshot, compact = true) {
+  const paths = new Set([...before, ...after].filter(([,value]) => !!journalRef(value)).map(([path]) => path));
+  const result = diff(before.filter(([path]) => !paths.has(path)), after.filter(([path]) => !paths.has(path)), compact);
+  if (!paths.size) return result;
+  const old = new Map(before), next = new Map(after);
+  const resources = [...paths].sort().map(path => ({path,before:journalRef(old.get(path)),after:journalRef(next.get(path))}));
+  return {...result, checksum: hash(JSON.stringify([result.checksum,resources])), resources};
+}
+
 async function access(id: string, write = false, expectedProject?: string) {
   const workspace = row(id);
   if (expectedProject && workspace.project !== expectedProject) throw new BridgeError("Workspace belongs to another project.");
   const data = snapshot(id, workspace.revision);
-  const project = await pickProject(workspace.project, data.map(([path]) => path), write);
-  if (!samePath(project.root, workspace.root) || (write && (!project.directEngineering || workspace.closed))) {
+  const project = await pickProject(workspace.project, data.map(([path]) => path), write, true,"engineering");
+  if (!samePath(project.root, workspace.root) || (write && (!workspaceWriteEnabled(project) || workspace.closed))) {
     throw new BridgeError("Workspace is closed or unavailable under the current owner policy.");
+  }
+  for (const {path} of workspaceResources(id, workspace.revision)) {
+    if (!engineeringResourceAllowed(project,path,write)) throw new BridgeError("Workspace resource permission changed.");
   }
   return { workspace, project, data };
 }
@@ -143,23 +144,75 @@ async function source(project: Project, path: string) {
   }
 }
 
-export async function workspaceSelection(project: Project, directories: string[] | "project") {
-  if (!project.freedomMode) throw new BridgeError("Directory selection requires Freedom Mode.");
-  if (directories !== "project") for (const dir of directories) await checkedDirectory(project.root, dir);
+async function scopeEntry(project: Project, path: string) {
+  const stage = "scope_resolution";
+  try { safePath(path); }
+  catch { throw new BridgeDiagnosticError("SCOPE_PATH_DENIED", stage, "Scope path is outside the Bridge file policy."); }
+  if (isArchivedPath(project, path)) {
+    throw new BridgeDiagnosticError("SCOPE_PATH_DENIED", stage, "Archived paths are unavailable in scope.");
+  }
+  try {
+    const parts = path.split("/");
+    let absolute = project.root;
+    for (const [index, part] of parts.entries()) {
+      absolute = join(absolute, part);
+      const stat = await lstat(absolute);
+      const leaf = index === parts.length - 1;
+      if (stat.isSymbolicLink() || !samePath(await realpath(absolute), absolute) ||
+        (!stat.isDirectory() && !(leaf && stat.isFile() && stat.nlink === 1))) {
+        throw new BridgeDiagnosticError("SCOPE_UNSAFE_PATH", stage, "Scope requires unlinked directories or regular files. Check " + path);
+      }
+      if (leaf) {
+        if (stat.isDirectory() && projectEngineeringEnabled(project) && !ordinaryEngineeringPath(project,path))
+          throw new BridgeDiagnosticError("SCOPE_PATH_DENIED", stage, "Scope directory is outside the project engineering policy.");
+        return stat.isDirectory() ? "directory" : "file";
+      }
+    }
+  } catch (error) {
+    if (error instanceof BridgeError) throw error;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") throw new BridgeDiagnosticError("SCOPE_PATH_NOT_FOUND", stage, "Scope path does not exist: " + path);
+    throw new BridgeDiagnosticError("SCOPE_PATH_UNAVAILABLE", stage, "Cannot inspect scope path: " + path, code);
+  }
+}
+
+export async function workspaceSelection(project: Project, scope: string[] | "project") {
+  if (!project.freedomMode) throw new BridgeError("Scope selection requires Freedom Mode.");
+  const allowed = (path: string) => allowsEngineeringSnapshotFile(project,path,true,
+    projectEngineeringEnabled(project) || isProjectReadOnlyRoot(project,path));
+  const directories: string[] = [];
+  const exactFiles = new Set<string>();
+  if (scope !== "project") for (const path of new Set(scope)) {
+    if (await scopeEntry(project, path) === "directory") {
+      directories.push(path);
+    } else {
+      if (!allowed(path)) {
+        throw new BridgeDiagnosticError("SCOPE_FILE_DENIED", "scope_resolution", "Scope file is outside the editable file policy: " + path);
+      }
+      exactFiles.add(path);
+    }
+  }
+  if (scope !== "project" && !directories.length) return { files: [...exactFiles], exactFiles, directories };
   const { stdout } = await gitCommand(project, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
-    ...(directories === "project" ? [] : directories)]);
-  return [...new Set(stdout.split("\0").filter(Boolean))].sort().filter(path => {
-    try { return allowsFile(project, path, true); } catch { return false; }
+    ...directories]);
+  const inventoryFiles = stdout.split("\0").filter(Boolean).filter(path => {
+    try { return allowed(path); } catch { return false; }
   });
+  return { files: [...new Set([...inventoryFiles, ...exactFiles])].sort(), exactFiles, directories };
 }
 
 export async function createWorkspace(projectId: string, files: string[], scope?: string[] | "project") {
-  const project = await pickProject(projectId, files, true);
+  const project = await pickProject(projectId, files, true, true,"engineering");
   if (!project.freedomMode && files.length > 64) throw new BridgeError("Select at most 64 files outside Freedom Mode.");
   const explicit = new Set(files);
-  if (scope) files = [...new Set([...files, ...await workspaceSelection(project, scope)])];
+  const selection = scope ? await workspaceSelection(project, scope) : undefined;
+  if (selection) {
+    files = [...new Set([...files, ...selection.files])];
+    for (const path of selection.exactFiles) explicit.add(path);
+  }
   const omitted: string[] = [];
-  if (!project.directEngineering) throw new BridgeError("Direct engineering is disabled by the owner.");
+  if (!workspaceWriteEnabled(project)) throw new BridgeError("Workspace engineering is disabled by the owner.");
+  if (projectEngineeringEnabled(project)) await verifyEngineeringPaths(project.root,files);
   const data: Snapshot = [];
   const pathKeys = new Set(files.map(path => path.toLowerCase()));
   if (pathKeys.size !== files.length) throw new BridgeError("Workspace paths collide by case.");
@@ -176,8 +229,11 @@ export async function createWorkspace(projectId: string, files: string[], scope?
       omitted.push(path);
       continue;
     }
+    if (content === null && (selection?.exactFiles.has(path) || engineeringReadOnlyFile(project,path))) {
+      throw new BridgeDiagnosticError("SCOPE_PATH_NOT_FOUND", "scope_resolution", "Scope path does not exist: " + path);
+    }
     if (scope && !explicit.has(path) && content === null) continue;
-    if (content === null && (!project.directEngineering.allowCreate)) {
+    if (content === null && !workspaceFileOperationAllowed(project,"allowCreate")) {
       throw new BridgeError("Creation of this selected file is disabled by the owner.");
     }
     data.push([path, content]);
@@ -203,14 +259,19 @@ export async function createWorkspace(projectId: string, files: string[], scope?
 }
 
 export async function workspaceInfo(id: string, offset = 0, limit = 100) {
-  const { workspace: w, data } = await access(id);
+  const { workspace: w, data, project } = await access(id);
   const base = new Map(snapshot(id, 0));
+  const files = [...data.map(([path, text]) => ({ path, hash: text === null ? null : hash(text),
+    baseHash: base.get(path) == null ? null : hash(base.get(path)!), exists: text !== null,
+    ...(isProjectReadOnlyFile(project,path) ? {readOnly:true} : {}) })),
+    ...workspaceResources(id, w.revision).map(({ path, before, after }) => ({
+      path, hash: after?.sha256 ?? null, baseHash: before?.sha256 ?? null, exists: after !== null, binary: true, bytes: after?.bytes ?? null,
+    }))];
   return { workspaceId: id, projectId: w.project, revision: w.revision, baseCommit: w.head,
     status: w.closed ? "closed" : "open", lifecycle: workspaceLifecycle(w), lock: "revision_compare_and_swap",
     createdAt: new Date(w.created).toISOString(), updatedAt: new Date(w.updated).toISOString(),
-    fileCount: data.length, nextFileOffset: data.length > offset + limit ? offset + limit : null,
-    files: data.slice(offset, offset + limit).map(([path, text]) => ({ path, hash: text === null ? null : hash(text),
-      baseHash: base.get(path) == null ? null : hash(base.get(path)!), exists: text !== null })),
+    fileCount: files.length, nextFileOffset: files.length > offset + limit ? offset + limit : null,
+    files: files.slice(offset, offset + limit),
     history: database().prepare("SELECT revision,actor,created,task FROM revisions WHERE workspace=? ORDER BY revision DESC LIMIT 100").all(id),
     handoffs: database().prepare("SELECT task AS taskId,revision FROM handoffs WHERE workspace=? ORDER BY rowid DESC LIMIT 30").all(id),
     audit: database().prepare("SELECT revision,event,authorization,reference,checksum,created FROM engineering_events WHERE workspace=? ORDER BY sequence DESC LIMIT 50").all(id),
@@ -306,6 +367,8 @@ function preview(result: ReturnType<typeof diff>) {
 }
 
 function validateDiff(project: Project, result: ReturnType<typeof diff>, ...snapshots: Snapshot[]) {
+  if (result.files.some(({path}) => engineeringReadOnlyFile(project,path)))
+    throw new BridgeError("Changes to read-only workspace dependencies cannot be integrated.");
   const paths = new Set(result.files.map(({ path }) => path));
   for (const data of snapshots) for (const [path, content] of data) {
     if (paths.has(path) && content !== null) requireSafeText(content, path, projectFileLimit(project), project);
@@ -316,13 +379,13 @@ function changedData(data: Snapshot, project: Project, changes: Change[]): Snaps
   const seen = new Set<string>();
   for (const { path, content } of changes) {
     safePath(path);
-    if (!allowsFile(project, path, true) || (!next.has(path) && (!project.freedomMode || content === null)) || seen.has(path)) throw new BridgeError("Changes must name distinct, selected workspace paths.");
+    if (!allowsEngineeringFile(project, path, true) || (!next.has(path) && (!project.freedomMode || content === null)) || seen.has(path)) throw new BridgeError("Changes must name distinct, selected workspace paths.");
     seen.add(path);
     const before = next.get(path) ?? null;
-    if (content === null && !project.directEngineering?.allowDelete) throw new BridgeError("Deletion is disabled.");
+    if (content === null && !workspaceFileOperationAllowed(project,"allowDelete")) throw new BridgeError("Deletion is disabled.");
     if (content !== null) {
       requireSafeText(content, path, projectFileLimit(project), project);
-      if (before === null && (!project.directEngineering?.allowCreate || !allowsFile(project, path, true))) {
+      if (before === null && !workspaceFileOperationAllowed(project,"allowCreate")) {
         throw new BridgeError("Creation is disabled for this path.");
       }
     }
@@ -359,11 +422,16 @@ export async function prepareTextEdits(id: string, revision: number, description
 
 async function verifyNewWorkspacePaths(project: Project, data: Snapshot, changes: Change[]) {
   if (!project.freedomMode) return;
-  const present = new Set(data.map(([path]) => process.platform === "win32" ? path.toLowerCase() : path));
+  const canonical = projectEngineeringEnabled(project);
+  const keyOf = (path: string) => canonical || process.platform === "win32" ? path.toLowerCase() : path;
+  const present = new Set(data.map(([path]) => keyOf(path)));
+  for (const {path} of changes) if (!allowsEngineeringFile(project,path,true))
+    throw new BridgeError("File is outside the workspace policy: " + path);
+  if (canonical && changes.length)
+    await verifyEngineeringPaths(project.root,[...data.map(([path]) => path),...changes.map(change => change.path)]);
   for (const { path } of changes) {
-    if (!allowsFile(project, path, true)) throw new BridgeError("File is outside the workspace policy: " + path);
     if (data.some(([existing]) => existing === path)) continue;
-    const key = process.platform === "win32" ? path.toLowerCase() : path;
+    const key = keyOf(path);
     if (present.has(key) || [...present].some(item => item.startsWith(key + "/") || key.startsWith(item + "/")))
       throw new BridgeError("Workspace path conflicts with an existing path: " + path);
     if (await source(project, path) !== null) throw new BridgeError("New workspace path already exists in the project: " + path);
@@ -371,14 +439,62 @@ async function verifyNewWorkspacePaths(project: Project, data: Snapshot, changes
   }
 }
 
+async function validateWorkspaceResources(workspace: Workspace, project: Project, data: Snapshot, input: PatchInput) {
+  const previous = new Map(workspaceResources(workspace.id, workspace.revision).map(change => [change.path, change]));
+  for (const {path} of input.changes) for (const existing of previous.keys()) {
+    const key = path.toLowerCase(), other = existing.toLowerCase();
+    if (key === other || key.startsWith(other + "/") || other.startsWith(key + "/"))
+      throw new BridgeError("Text patch conflicts with a workspace resource: " + path);
+  }
+  const paths = [...data.map(([path]) => path), ...input.changes.map(change => change.path), ...previous.keys()].map(path => path.toLowerCase());
+  for (const { path, before, after } of input.resources ?? []) {
+    if (!input.sourceTaskId || !engineeringResourceAllowed(project,path,true) ||
+        (!before && !workspaceFileOperationAllowed(project,"allowCreate")) || (!after && !workspaceFileOperationAllowed(project,"allowDelete"))) {
+      throw new BridgeError("Resource change is outside the workspace policy: " + path);
+    }
+    const key = path.toLowerCase();
+    const prior = previous.get(path);
+    if (paths.some(other => other.startsWith(key + "/") || key.startsWith(other + "/") || (other === key && !prior))) {
+      throw new BridgeError("Resource path conflicts with a workspace path: " + path);
+    }
+    if (!prior) paths.push(key);
+    if (projectEngineeringEnabled(project)) await verifyEngineeringPaths(project.root,[path]);
+    let current = prior?.after?.sha256 ?? null;
+    if (!prior) {
+      const live = await readExactFile(project.root, path, checkpointBlobLimit).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (live) current = sha(live);
+    }
+    if (current !== (before?.sha256 ?? null)) throw new BridgeError("Workspace baseline conflicts with the saved task: " + path);
+    for (const ref of [before, after]) if (ref) validateFreedomMedia(project, path, await readCheckpointBlob(ref));
+    previous.set(path, {path, before: prior ? prior.before : before, after});
+  }
+  return previous;
+}
+
+async function validateImportedScope(project: Project, data: Snapshot, input: PatchInput) {
+  const plan = input.isolatedWritePlan;
+  if (!plan) return;
+  await verifyIsolatedOutputPaths(project,plan);
+  const before = new Map(data);
+  for (const {path,content} of input.changes)
+    verifyIsolatedChange(project,plan,path,before.get(path) == null,content === null);
+  for (const {path,before,after} of input.resources ?? [])
+    verifyIsolatedChange(project,plan,path,!before,!after);
+}
+
 export async function preparePatch(id: string, revision: number, input: PatchInput) {
   const { workspace, project, data } = await access(id, true);
   if (workspace.revision !== revision) throw new BridgeError("Workspace revision changed.");
   const payload = JSON.stringify({ ...input, description: redact(input.description), reason: redact(input.reason) });
+  await validateImportedScope(project,data,input);
   await verifyNewWorkspacePaths(project, data, input.changes);
+  await validateWorkspaceResources(workspace, project, data, input);
   const next = changedData(data, project, input.changes);
   const result = diff(data, next);
-  if (!result.files.length) throw new BridgeError("Patch has no changes.");
+  if (!result.files.length && !input.resources?.length) throw new BridgeError("Patch has no changes.");
   validateDiff(project, result, data, next);
   if (!project.freedomMode && !input.sourceTaskId && Buffer.byteLength(result.patch) > maxPreview) throw new BridgeError("Patch exceeds the full review limit; split it into smaller operations.");
   const patchId = randomUUID(), expires = Date.now() + expiresIn;
@@ -392,7 +508,8 @@ export async function preparePatch(id: string, revision: number, input: PatchInp
     audit(id, revision, "patch_prepared", patchId, checksum);
   });
   return { workspaceId: id, patchId, baseRevision: revision, approvalHash: checksum, expiresAt: new Date(expires).toISOString(),
-    status: "ready_to_apply", authorization: policyAuthorization, ...preview(result) };
+    status: "ready_to_apply", authorization: policyAuthorization, ...preview(result),
+    ...(input.resources?.length && { files: [...result.files, ...resourceMetadata(input.resources)] }) };
 }
 
 export async function prepareDirectProjectPatch(projectId: string, expectedHead: string, input: {
@@ -434,7 +551,9 @@ export async function applyPatch(id: string, checksum: string) {
   if (workspace.revision !== record.revision) throw new BridgeError("Workspace revision changed.");
   const input: PatchInput = JSON.parse(record.payload);
   if (input.projectHead && !project.trustedDeveloper) throw new BridgeError("Trusted Developer permission was revoked.");
+  await validateImportedScope(project,data,input);
   await verifyNewWorkspacePaths(project, data, input.changes);
+  const resources = await validateWorkspaceResources(workspace, project, data, input);
   const next = changedData(data, project, input.changes);
   const revision = transaction(() => {
     if (database().prepare(`SELECT 1 FROM project_operations WHERE workspace=? AND state IN ('applying','reverting')`).get(record.workspace)) {
@@ -451,6 +570,11 @@ export async function applyPatch(id: string, checksum: string) {
     const nextRevision = record.revision + 1;
     database().prepare("INSERT INTO revisions VALUES(?,?,?,?,?,?)")
       .run(workspace.id, nextRevision, JSON.stringify(next), input.sourceTaskId ? "codex" : "chatgpt", now, input.sourceTaskId ?? null);
+    for (const {path} of input.resources ?? []) {
+      const resource = resources.get(path)!;
+      database().prepare("INSERT INTO workspace_resource_revisions VALUES(?,?,?,?,?)")
+        .run(workspace.id, nextRevision, path, JSON.stringify(resource.before), JSON.stringify(resource.after));
+    }
     database().prepare("UPDATE patches SET applied=? WHERE id=?").run(now, id);
     audit(workspace.id, nextRevision, "patch_applied", id, checksum);
     return nextRevision;
@@ -459,7 +583,8 @@ export async function applyPatch(id: string, checksum: string) {
     const change = diff(snapshot(workspace.id, 0), next);
     return applyWorkspaceToProject(workspace.id, revision, change.checksum, input.projectHead, input.description, false, () => false, true);
   }
-  return { workspaceId: workspace.id, revision, status: "applied", authorization: policyAuthorization, files: diff(data, next).files };
+  return { workspaceId: workspace.id, revision, status: "applied", authorization: policyAuthorization,
+    files: [...diff(data, next).files, ...resourceMetadata(input.resources ?? [])] };
 }
 
 async function confirm(display: object, expected: string) {
@@ -482,19 +607,24 @@ export async function approvePatch(id: string) {
 export async function workspaceDiff(id: string) {
   const { workspace, data, project } = await access(id);
   const before = snapshot(id, 0);
-  const result = diff(before, data);
+  const resources = changedResources(id, workspace.revision);
+  const result = operationDiff([...before, ...resources.map(({path,before}) => [path,journalResource(before)] as [string,string|null])],
+    [...data, ...resources.map(({path,after}) => [path,journalResource(after)] as [string,string|null])]);
   validateDiff(project, result, before, data);
-  return { workspaceId: id, revision: workspace.revision, ...preview(result) };
+  return { workspaceId: id, revision: workspace.revision, ...preview(result),
+    ...(resources.length && { binaryChanges: resourceMetadata(resources), textPatchOnly: true }) };
 }
 
 async function exportData(id: string) {
   const { workspace, project, data } = await access(id);
+  if (changedResources(id, workspace.revision).length)
+    throw new BridgeError("This workspace contains binary changes. Materialize the revision to keep files and resource bytes together.");
   const base = snapshot(id, 0), result = diff(base, data);
   validateDiff(project, result, base, data);
   const original = new Map(base);
   const conflicts: string[] = [];
   for (const { path } of result.files) {
-    if (await source(project, path) !== original.get(path)) conflicts.push(path);
+    if (await source(project, path) !== (original.get(path) ?? null)) conflicts.push(path);
   }
   return { workspace, result, conflicts };
 }
@@ -522,25 +652,17 @@ export async function saveWorkspaceExport(id: string, revision: number, checksum
   if (!latest.project.allowTasks || !latest.project.directEngineering || latest.workspace.revision !== revision ||
       !samePath(await workspaceExportRoot(), root)) throw new BridgeError("Workspace or export policy changed.");
   const file = id + "-r" + revision + ".patch";
-  const temporary = join(root, "pending-" + randomUUID() + ".tmp");
   audit(id, revision, "export_requested", file, checksum);
-  let temporaryCreated = false;
   try {
-    await writeFile(temporary, result.patch, { flag: "wx", mode: 0o600 });
-    temporaryCreated = true;
-    transaction(() => {
+    await publishFile(join(root, file), result.patch, hash(result.patch), { transaction: publish => transaction(() => {
       if (row(id).revision !== revision) throw new BridgeError("Workspace revision changed during export.");
-      linkSync(temporary, join(root, file));
+      publish();
       audit(id, revision, "patch_exported", file, checksum);
-    });
+    }) });
   } catch (error) {
     audit(id, revision, "export_failed", file, checksum);
     if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new BridgeError("This workspace revision is already exported.");
     throw error;
-  } finally {
-    if (temporaryCreated) await unlink(temporary).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-    });
   }
   return { workspaceId: workspace.id, revision, checksum, file, status: "exported", authorization: policyAuthorization };
 }
@@ -560,18 +682,26 @@ export async function exportWorkspace(id: string, destination: string) {
 
 export async function workspaceTaskPaths(id: string, revision: number, projectId: string) {
   const { workspace, project, data } = await access(id, false, projectId);
-  if (workspace.closed || workspace.revision !== revision || !project.freedomMode) throw new BridgeError("Workspace revision or Freedom Mode is unavailable.");
+  if (workspace.closed || workspace.revision !== revision || !project.freedomMode)
+    throw new BridgeDiagnosticError("workspace_revision_unavailable", "scope_resolution", "Select an open workspace at its current revision in a Freedom Mode project.");
   return data.map(([path]) => path);
 }
 
-export async function workspaceInput(id: string, revision: number, projectId: string, files: string[], write: boolean, allowNew = false) {
+export async function workspaceInput(id: string, revision: number, projectId: string, files: string[], write: boolean, allowNew = false,
+    readOnlyInputs = false) {
   const { workspace, data, project } = await access(id, write, projectId);
-  if (workspace.closed || workspace.revision !== revision) throw new BridgeError("Workspace closed or revision changed.");
+  if (workspace.closed || workspace.revision !== revision)
+    throw new BridgeDiagnosticError("workspace_revision_unavailable", "scope_resolution", "Select an open workspace at its current revision.");
   const selected = new Map<string, string>();
   const content = new Map(data);
+  for (const path of files) if (!allowsEngineeringSnapshotFile(project,path,write,readOnlyInputs))
+    throw new BridgeError("Selected workspace input is outside the task policy.");
+  if (projectEngineeringEnabled(project) && files.length) await verifyEngineeringPaths(project.root,files);
   for (const path of files) {
-    const text = content.get(path);
-    if ((!content.has(path) && !(allowNew && project.freedomMode && write)) || (!write && text == null)) throw new BridgeError("Selected file is absent from this workspace revision.");
+    const dependency = readOnlyInputs && engineeringReadOnlyFile(project,path);
+    const text = dependency && !content.has(path) ? await source(project,path) : content.get(path);
+    if (dependency && text == null) throw new BridgeError("Read-only dependency is absent: " + path);
+    if ((!content.has(path) && !dependency && !(allowNew && project.freedomMode && write)) || (!write && text == null)) throw new BridgeError("Selected file is absent from this workspace revision.");
     if (text != null) {
       requireSafeText(text, path, projectFileLimit(project), project);
       selected.set(path, text);
@@ -584,12 +714,21 @@ export async function materializeWorkspace(id: string, destination: string) {
   if (!isAbsolute(destination)) throw new BridgeError("Use an absolute, new local directory.");
   const { workspace, data, project } = await access(id);
   for (const [path, content] of data) if (content !== null) requireSafeText(content, path, projectFileLimit(project), project);
-  const checksum = hash(JSON.stringify([id, workspace.revision, destination, data]));
-  await confirm({ workspaceId: id, revision: workspace.revision, destination, files: data.filter(([, text]) => text !== null).map(([path]) => path), checksum }, checksum);
+  const resources = workspaceResources(id, workspace.revision);
+  const checksum = hash(JSON.stringify([id, workspace.revision, destination, data, resources]));
+  const files = data.filter(([, text]) => text !== null).map(([path]) => path);
+  await confirm({ workspaceId: id, revision: workspace.revision, destination,
+    files: [...files, ...resources.filter(resource => resource.after).map(resource => resource.path)], checksum }, checksum);
   const current = await access(id);
   if (current.workspace.revision !== workspace.revision) throw new BridgeError("Workspace revision changed.");
   for (const [path, content] of current.data) if (content !== null) requireSafeText(content, path, projectFileLimit(current.project), current.project);
-  await writeFiles(destination, new Map(data.flatMap(([path, text]) => text === null ? [] : [[path, text]])));
+  const contents = new Map<string, string | Buffer>(data.flatMap(([path, text]) => text === null ? [] : [[path, text]]));
+  for (const resource of resources) if (resource.after) {
+    const bytes = await readCheckpointBlob(resource.after);
+    validateFreedomMedia(current.project, resource.path, bytes);
+    contents.set(resource.path, bytes);
+  }
+  await writeFiles(destination, contents);
   console.log("Snapshot copied. Run checks locally only after reviewing the executable content.");
 }
 
@@ -597,6 +736,11 @@ export function recordHandoff(taskId: string, workspaceId: string, revision: num
   transaction(() => {
     const current = row(workspaceId);
     if (current.closed || current.revision !== revision) throw new BridgeError("Workspace closed or revision changed.");
+    const previous = database().prepare("SELECT workspace,revision FROM handoffs WHERE task=?").get(taskId);
+    if (previous) {
+      if (previous.workspace !== workspaceId || previous.revision !== revision) throw new BridgeError("Task workspace handoff changed.");
+      return;
+    }
     database().prepare("INSERT INTO handoffs VALUES(?,?,?)").run(taskId, workspaceId, revision);
     audit(workspaceId, revision, "codex_handoff", taskId);
   });
@@ -605,7 +749,8 @@ export function recordHandoff(taskId: string, workspaceId: string, revision: num
 async function readSource(projectId: string, path: string, workspaceId?: string, requestedRevision?: number) {
   if (!workspaceId) {
     if (requestedRevision !== undefined) throw new BridgeError("A historical revision requires workspaceId.");
-    const project = await pickProject(projectId, [path]);
+    const project = await pickProject(projectId, [path],false,false,"engineering");
+    if (projectEngineeringEnabled(project)) await verifyEngineeringPaths(project.root,[path]);
     const text = await readText(project.root, path, projectFileLimit(project)).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") throw new BridgeDiagnosticError("FILE_NOT_FOUND","source_read","File is absent from the project: " + path);
       throw error;
@@ -614,7 +759,7 @@ async function readSource(projectId: string, path: string, workspaceId?: string,
   }
   const { workspace, data, project } = await access(workspaceId, false, projectId);
   const revision = requestedRevision ?? workspace.revision;
-  if (!allowsFile(project, path)) throw new BridgeError("File is outside the current policy.");
+  if (!allowsEngineeringFile(project, path)) throw new BridgeError("File is outside the current policy.");
   const text = new Map(revision === workspace.revision ? data : snapshot(workspaceId, revision)).get(path);
   if (text == null) throw new BridgeDiagnosticError("FILE_NOT_FOUND","source_read","File is absent from this workspace revision: " + path);
   return { text, changed: new Map(snapshot(workspaceId, 0)).get(path) !== text, revision, reviews: project.reviewedContent[path] };
@@ -733,19 +878,27 @@ export async function searchCode(input: Search) {
 export async function projectChecks(projectId: string) {
   const project = await pickProject(projectId, []);
   const global = (await configuration()).buildRunner;
-  const checks = (project.directEngineering?.localChecks ?? []).map(({ id, recipe, timeoutSeconds }) => {
+  const checks = (project.directEngineering?.localChecks ?? []).map(({ id, recipe, timeoutSeconds, fullBrowserTimeoutSeconds }) => {
     const runner = project.allowTasks && recipe ? project.buildRunner : undefined;
     const android = recipe?.startsWith("android-");
-    const docker = android ? runner?.androidDocker && (recipe !== "android-instrumented-tests" || runner.androidDocker.instrumented)
-      : runner?.imageId;
-    const native = android ? runner?.android && !runner.androidDocker && ["android-debug-build", "android-unit-tests"].includes(recipe!)
-      : (runner?.appServer || runner?.dependencyCache?.windowsNpm) && ["typecheck", "unit-tests", "web-build"].includes(recipe!);
+    const cam05 = isCam05Recipe(recipe);
+    const docker = cam05 ? false : android ? runner?.androidDocker && (recipe !== "android-instrumented-tests" || runner.androidDocker.instrumented)
+      : !recipe?.startsWith("bridge-") && runner?.imageId;
+    const native = process.platform === "win32" && (cam05 ? process.arch === "x64" && !!runner?.cam05?.[recipe]
+      : android ? runner?.android && !runner.androidDocker && ["android-debug-build", "android-unit-tests"].includes(recipe!)
+      : (runner?.appServer || runner?.dependencyCache?.windowsNpm) && ["typecheck", "unit-tests", "web-build"].includes(recipe!)
+        || project.trustedDeveloper && runner?.appServer && recipe?.startsWith("bridge-") &&
+          (recipe !== "bridge-tests" || !!runner.bridgeTestTools));
     const backend = global?.appServer && native ? "app-server" : global?.dockerExecutable && docker ? "docker" : null;
-    return { checkId: id, timeoutSeconds, executorRegistered: backend !== null, backend };
+    return { checkId: id, recipe, timeoutSeconds, ...(fullBrowserTimeoutSeconds !== undefined && { fullBrowserTimeoutSeconds }),
+      executorRegistered: backend !== null, backend };
   });
+  const replay = project.buildRunner?.privateJvmReplay;
   return { projectId, profiles: project.directEngineering?.checkProfiles ?? {},
     execution: checks.some(check => check.executorRegistered) ? "registered_isolated_runner" : "local_owner_only",
-    recentRuns: database().prepare("SELECT id AS checkRunId,CASE WHEN state='queued_v2' THEN 'queued' ELSE state END AS status,requested FROM check_runs WHERE project=? ORDER BY rowid DESC LIMIT 12").all(projectId), checks };
+    recentRuns: database().prepare("SELECT id AS checkRunId,CASE WHEN state='queued_v2' THEN 'queued' ELSE state END AS status,requested FROM check_runs WHERE project=? ORDER BY rowid DESC LIMIT 12").all(projectId),
+    checks: replay ? [...checks, {checkId:replay.checkId, recipe:privateJvmRecipe,
+      timeoutSeconds:privateReplayTimeoutSeconds, executorRegistered:false, backend:null}] : checks };
 }
 
 export async function prepareProjectCheck(projectId: string, expectedHead: string, checkId: string) {
@@ -762,7 +915,8 @@ export async function prepareProjectCheck(projectId: string, expectedHead: strin
 export async function checkWorkspace(workspaceId: string, allowClosed = false) {
   const { workspace, project, data } = await access(workspaceId);
   if (workspace.closed && !allowClosed) throw new BridgeError("Workspace is closed.");
-  return { project, revision: workspace.revision, data, base: snapshot(workspaceId, 0) };
+  return { project, revision: workspace.revision, data, base: snapshot(workspaceId, 0),
+    resources: changedResources(workspaceId, workspace.revision) };
 }
 
 type ProjectOperation = { id: string; workspace: string; root: string; revision: number; checksum: string; base: string; edited: string;
@@ -821,19 +975,32 @@ async function operationProject(record: ProjectOperation, reviewOnly = false) {
   const w = row(record.workspace);
   const base = JSON.parse(record.base) as Snapshot;
   const data = JSON.parse(record.edited) as Snapshot;
-  const project = await pickProject(w.project, reviewOnly ? [] : base.map(([path]) => path), !reviewOnly);
+  const resourcePaths = new Set([...base,...data].filter(([,value])=>journalRef(value)).map(([path])=>path));
+  const project = await pickProject(w.project, reviewOnly ? [] : base.filter(([path])=>!resourcePaths.has(path)).map(([path]) => path), !reviewOnly);
   if ((!reviewOnly && (!project.workflow || !project.directEngineering)) || !samePath(project.root, record.root)) {
     throw new BridgeError("Original repository access was revoked or changed.");
   }
-  if (diff(base, data).checksum !== record.checksum && diff(base, data, false).checksum !== record.checksum) throw new BridgeError("Project operation journal integrity check failed.");
+  for (const path of resourcePaths) if (!project.trustedDeveloper || !binaryAllowed(project,path,!reviewOnly))
+    throw new BridgeError("Project resource permission changed.");
+  if (operationDiff(base, data).checksum !== record.checksum && operationDiff(base, data, false).checksum !== record.checksum)
+    throw new BridgeError("Project operation journal integrity check failed.");
   const recovered = database().prepare("SELECT data,digest FROM recovered_project_bytes WHERE operation=?").get(record.id);
   if (recovered && hash(String(recovered.data)) !== recovered.digest) throw new BridgeError("Recovered physical bytes failed their checksum.");
   return { project, base, data: recovered ? JSON.parse(String(recovered.data)) as Snapshot : data };
 }
 
+async function operationSource(project: Project, path: string) {
+  if (!project.trustedDeveloper || !binaryAllowed(project,path,true)) return source(project,path);
+  const bytes = await readExactFile(project.root,path,checkpointBlobLimit).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  return bytes === null ? null : journalResource({sha256:sha(bytes),bytes:bytes.length});
+}
+
 async function currentFiles(project: Project, selected: Snapshot) {
   const result: Snapshot = [];
-  for (const [path] of selected) result.push([path, await source(project, path)]);
+  for (const [path] of selected) result.push([path, await operationSource(project, path)]);
   return result;
 }
 
@@ -850,7 +1017,7 @@ async function validateTransfer(project: Project, before: Snapshot, after: Snaps
   }
   // Git checks path and patch structure. It is deliberately not used to write, because
   // its checkout conversions can rewrite CRLF or encoding after the check.
-  await applyGitPatch(project, diff(before, after).patch, true);
+  await applyGitPatch(project, operationDiff(before, after).patch, true);
 }
 
 export async function writeProjectFiles(project: Project, before: Snapshot, after: Snapshot) {
@@ -858,8 +1025,9 @@ export async function writeProjectFiles(project: Project, before: Snapshot, afte
   for (const [path, text] of after) {
     const old = expected.get(path);
     if (old === text) continue;
+    if (isProjectReadOnlyFile(project,path)) throw new BridgeError("Write targets a read-only project path: " + path);
     const target = join(project.root, safePath(path));
-    if (await source(project, path) !== old) throw new BridgeError("Selected file changed: " + path);
+    if (await operationSource(project, path) !== old) throw new BridgeError("Selected file changed: " + path);
     if (text === null) {
       await unlink(target);
       continue;
@@ -875,14 +1043,25 @@ export async function writeProjectFiles(project: Project, before: Snapshot, afte
       }
     }
     const mode = old === null ? 0o644 : (await lstat(target)).mode & 0o777;
-    const temporary = join(dirname(target), ".bridge-" + randomUUID() + ".tmp");
-    await writeFile(temporary, text, { flag: "wx", mode });
-    try {
-      if (await source(project, path) !== old) throw new BridgeError("Selected file changed: " + path);
-      if (old === null) linkSync(temporary, target);
-      else await rename(temporary, target);
-    } finally { await unlink(temporary).catch(() => {}); }
-    if (await source(project, path) !== text) throw new BridgeError("Physical bytes differ after transfer: " + path);
+    const ref = journalRef(text);
+    if (ref && (!project.trustedDeveloper || !binaryAllowed(project,path,true))) throw new BridgeError("Resource write permission changed.");
+    const bytes = ref && await readCheckpointBlob(ref);
+    if (bytes) validateFreedomMedia(project,path,bytes);
+    const content = bytes ?? text;
+    const authorize = async () => {
+      if (await operationSource(project, path) !== old) throw new BridgeError("Selected file changed: " + path);
+    };
+    if (old === null) {
+      await publishFile(target, content, sha(content), { mode, authorize });
+    } else {
+      const temporary = join(dirname(target), ".bridge-" + randomUUID() + ".tmp");
+      await writeFile(temporary, content, { flag: "wx", mode });
+      try {
+        await authorize();
+        await rename(temporary, target);
+      } finally { await unlink(temporary).catch(() => {}); }
+    }
+    if (await operationSource(project, path) !== text) throw new BridgeError("Physical bytes differ after transfer: " + path);
   }
 }
 
@@ -903,13 +1082,15 @@ async function rollbackFiles(project: Project, base: Snapshot, edited: Snapshot)
 export async function applyWorkspaceToProject(id: string, revision: number, checksum: string, expectedHead: string,
     description: string, previewOnly: boolean, handoffActive: () => boolean, requireTrustedDeveloper = false) {
   const { workspace, project, data } = await access(id, true);
+  const resources = changedResources(id,workspace.revision);
   if (requireTrustedDeveloper && !project.trustedDeveloper) throw new BridgeError("Trusted Developer permission was revoked.");
   if (!project.workflow && !previewOnly) throw new BridgeError("Original repository writes are disabled for this project.");
   const target = await gitTarget(project);
   if (workspace.revision !== revision) throw new BridgeError("Workspace revision changed.");
   const initial = snapshot(id, 0);
-  const change = diff(initial, data);
-  if (!change.patch || change.checksum !== checksum) {
+  const change = operationDiff([...initial,...resources.map(({path,before})=>[path,journalResource(before)] as [string,string|null])],
+    [...data,...resources.map(({path,after})=>[path,journalResource(after)] as [string,string|null])]);
+  if ((!change.patch && !resources.length) || change.checksum !== checksum) {
     throw new BridgeError("Empty patch or failed integrity check.");
   }
   validateDiff(project, change, initial, data);
@@ -917,7 +1098,13 @@ export async function applyWorkspaceToProject(id: string, revision: number, chec
   const original = new Map(initial);
   const before: Snapshot = [...selected].map(path => [path, original.get(path) ?? null]);
   const after = data.filter(([path]) => selected.has(path));
-  for (const { change: type } of change.files) {
+  for (const resource of resources) {
+    selected.add(resource.path);
+    before.push([resource.path,journalResource(resource.before)]);
+    after.push([resource.path,journalResource(resource.after)]);
+    for (const ref of [resource.before,resource.after]) if (ref) await readCheckpointBlob(ref);
+  }
+  for (const { change: type } of [...change.files,...resourceMetadata(resources)]) {
     if ((type === "created" && !project.directEngineering?.allowCreate) ||
         (type === "deleted" && !project.directEngineering?.allowDelete)) throw new BridgeError("Local file policy changed.");
   }
@@ -930,9 +1117,11 @@ export async function applyWorkspaceToProject(id: string, revision: number, chec
   ].filter(Boolean);
   if (!conflicts.length) await validateTransfer(project, before, after);
   const baseline = new Map(before), final = new Map(after);
-  const files = change.files.map(({ path, change: kind }) => ({ path, change: kind,
+  const files = [...change.files.map(({ path, change: kind }) => ({ path, change: kind,
     beforeHash: baseline.get(path) == null ? null : hash(baseline.get(path)!),
-    afterHash: final.get(path) == null ? null : hash(final.get(path)!) }));
+    afterHash: final.get(path) == null ? null : hash(final.get(path)!) })), ...resourceMetadata(resources).map(resource => ({
+      ...resource,beforeHash:resource.beforeSha256,afterHash:resource.afterSha256,
+    }))];
   const { patch, patchBytes, truncated } = preview(change);
   const info = { workspaceId: id, revision, checksum, git: target, authorizedBranch: project.workflow?.branch ?? null,
     conflicts, blockers, files, diff: patch, diffTruncated: truncated, patchBytes };
@@ -1097,7 +1286,7 @@ export async function pushProjectOperation(id: string, expectedHead: string) {
 
 const recoverableStates = ["recovery_required", "applying", "reverting"];
 const normalizedText = (value: string | null) => value?.replace(/\r\n/g, "\n") ?? null;
-const byteHash = (value: string | null) => value === null ? null : hash(value);
+const byteHash = (value: string | null) => value === null ? null : journalRef(value)?.sha256 ?? hash(value);
 
 export async function listProjectOperations(projectId: string, limit: number, offset: number) {
   await pickProject(projectId, []);
@@ -1139,6 +1328,7 @@ export async function projectOperationReview(projectId: string, id: string) {
   const record = operation(id);
   if (row(record.workspace).project !== projectId) throw new BridgeError("The operation belongs to another project.");
   const { base, data } = await operationProject(record, true);
+  if ([...base,...data].some(([,value])=>journalRef(value))) throw new BridgeError("Native text review does not include binary changes. Review workspace resource hashes separately.");
   const original = new Map(base);
   const changed = data.filter(([path, text]) => original.get(path) !== text);
   return { before: changed.map(([path]) => [path, original.get(path) ?? null] as const),

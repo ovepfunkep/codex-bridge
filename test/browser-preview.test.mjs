@@ -1,15 +1,34 @@
 import assert from "node:assert/strict";
 import { cp, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import test from "node:test";
 import { runBrowserPreview } from "../checks/browser-preview.mjs";
+import { buildSnapshot } from "../checks/snapshot-build.mjs";
 
 const dependencies = process.env.BRIDGE_TEST_PLAYWRIGHT_DEPS;
 const executablePath = process.env.BRIDGE_TEST_CHROMIUM;
 
+test("full browser timeout does not change filtered browser runs", async () => {
+  const { outputFiles } = await buildSnapshot(["src/browser-check.ts"], {
+    write: false,
+    define: { __filename: JSON.stringify(import.meta.filename), __dirname: JSON.stringify(import.meta.dirname) },
+    banner: { js: "import { createRequire } from 'node:module'; const require = createRequire(" + JSON.stringify(import.meta.url) + ");" },
+  });
+  const { browserCheckTimeout } = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
+  for (const selection of [undefined, {}, {workers: 2, repeat: 2}]) {
+    assert.equal(browserCheckTimeout(600, 1200, selection), 1200);
+  }
+  for (const selection of [{file: "web/e2e/example.spec.ts"}, {name: "Example"}, {failedFromCheckRunId: "previous"}]) {
+    assert.equal(browserCheckTimeout(600, 1200, selection), 600);
+  }
+  assert.equal(browserCheckTimeout(600, undefined), 600);
+  assert.equal(browserCheckTimeout(600, null), null);
+});
+
 test("Vite and Playwright exercise a synthetic mobile page and return bounded PNG and DOM output",
-  { skip: !dependencies || !executablePath, timeout: 60_000 }, async () => {
-    const project = await mkdtemp(resolve(".bridge-preview-test-"));
+  { skip: (!dependencies || !executablePath) && "Optional capability: Playwright and Chromium", timeout: 60_000 }, async () => {
+    const project = await mkdtemp(join(tmpdir(), "bridge-preview-test-"));
     const web = join(project, "web"), output = join(project, "output");
     await mkdir(join(web, "src"), { recursive: true });
     await mkdir(output);

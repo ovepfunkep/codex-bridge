@@ -1,7 +1,12 @@
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [ValidateSet('Start','Stop','Restart','Status','Doctor','InstallStartup','UninstallStartup','ForgetKey','Run')]
-    [string]$Action = 'Status'
+    [ValidateSet('Start','Stop','Restart','Status','Doctor','InstallStartup','UninstallStartup','ForgetKey','Run',
+        'PlanCandidate','ActivateCandidate','RollbackCandidate')]
+    [string]$Action = 'Status',
+    [string]$CandidateDirectory,
+    [ValidatePattern('^[a-f0-9]{64}$')][string]$ReceiptSha256,
+    [switch]$OwnerApproved,
+    [switch]$StartAfter
 )
 
 $ErrorActionPreference = 'Stop'
@@ -92,10 +97,208 @@ function StopManaged {
         Start-Sleep -Milliseconds 500
         if (-not (ManagerRunning)) { return }
     }
-    throw 'Stop requested. The manager is waiting for active Bridge tasks or a readiness probe to finish.'
+    throw 'Stop requested. The manager is waiting for local Bridge operations or a bounded activity probe.'
+}
+
+function Assert-MaintenancePath([string]$Path, [bool]$Directory) {
+    if ($Path -notmatch '^[A-Za-z]:\\' -or [IO.Path]::GetFullPath($Path) -cne $Path -or
+        [IO.DriveInfo]::new($Path.Substring(0,3)).DriveType -ne 'Fixed') { throw 'Maintenance requires a canonical path on a fixed drive.' }
+    $item = Get-Item -LiteralPath $Path -Force
+    if (($item -is [IO.DirectoryInfo]) -ne $Directory) { throw 'Unexpected maintenance file type.' }
+    for ($cursor = $item; $null -ne $cursor; $cursor = $(if ($cursor -is [IO.DirectoryInfo]) {$cursor.Parent} else {$cursor.Directory})) {
+        if ($cursor.Attributes -band [IO.FileAttributes]::ReparsePoint -or $cursor.LinkType) {
+            throw 'Linked maintenance paths are forbidden.'
+        }
+    }
+}
+
+function Get-MaintenanceHash([string]$File, [long]$Limit = 64MB) {
+    Assert-MaintenancePath $File $false
+    if ((Get-Item -LiteralPath $File).Length -gt $Limit) { throw 'Maintenance file exceeds the byte limit.' }
+    (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Read-MaintenanceReceipt([string]$Directory, [string]$Expected) {
+    Assert-MaintenancePath $Directory $true
+    $path = Join-Path $Directory 'candidate.json'
+    if ((Get-MaintenanceHash $path 4096) -cne $Expected) { throw 'Candidate receipt digest mismatch.' }
+    $bytes = [IO.File]::ReadAllBytes($path)
+    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant() -cne $Expected) {
+        throw 'Candidate receipt changed during verification.'
+    }
+    $receipt = [Text.UTF8Encoding]::new($false,$true).GetString($bytes) | ConvertFrom-Json -AsHashtable
+    if ($receipt -isnot [System.Collections.IDictionary] -or $receipt.Count -ne 6 -or
+        $receipt.format -cne 'codex-bridge-bundle-candidate-v1' -or $receipt.bridgeVersion -cnotmatch '^\d+\.\d+\.\d+(?:-rc\.\d+)?$' -or
+        $receipt.bundleSha256 -ceq $receipt.baseBundleSha256) { throw 'Invalid bundle candidate receipt.' }
+    foreach ($key in 'bundleSha256','baseBundleSha256','addonSha256','sourceSha256') {
+        if ($receipt[$key] -isnot [string] -or $receipt[$key] -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid candidate digest.' }
+    }
+    return $receipt
+}
+
+function Set-MaintenanceBundle([string]$Source, [string]$Target, [string]$Before, [string]$After, [string]$Backup) {
+    if ((Get-MaintenanceHash $Target) -cne $Before -or (Get-MaintenanceHash $Source) -cne $After) {
+        throw 'Installed base or candidate bundle digest differs from the receipt.'
+    }
+    if ($Backup -and (Test-Path -LiteralPath $Backup)) { throw 'This receipt already has a backup. Inspect or roll back the existing transaction.' }
+    $stage = Join-Path (Split-Path -Parent $Target) ('.bridge-candidate-' + [guid]::NewGuid().ToString('N'))
+    try {
+        $stream = [IO.File]::Open($stage,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try {
+            $inputFile = [IO.File]::OpenRead($Source)
+            try { $inputFile.CopyTo($stream) } finally { $inputFile.Dispose() }
+            $stream.Flush($true)
+        } finally { $stream.Dispose() }
+        if ((Get-MaintenanceHash $stage) -cne $After -or (Get-MaintenanceHash $Target) -cne $Before) {
+            throw 'Bundle bytes changed before replacement.'
+        }
+        if ($Backup) { [IO.File]::Replace($stage,$Target,$Backup) }
+        else { [IO.File]::Replace($stage,$Target,[NullString]::Value) }
+        if ((Get-MaintenanceHash $Target) -cne $After -or ($Backup -and (Get-MaintenanceHash $Backup) -cne $Before)) {
+            throw 'Replacement or backup could not be verified.'
+        }
+    } finally { if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage } }
+}
+
+function Invoke-MaintenanceNode([string]$Node, [string[]]$Arguments) {
+    $start = [Diagnostics.ProcessStartInfo]::new($Node)
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $null = $start.Environment.Remove('NODE_OPTIONS')
+    $null = $start.Environment.Remove('NODE_PATH')
+    $null = $start.Environment.Remove('CODEX_BRIDGE_TUNNEL_RUNTIME_KEY')
+    foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
+    $child = [Diagnostics.Process]::Start($start)
+    try {
+        $output = $child.StandardOutput.ReadToEndAsync()
+        $null = $child.StandardError.ReadToEndAsync()
+        if (!$child.WaitForExit(8000)) {
+            $child.Kill($true)
+            $null = $child.WaitForExit(3000)
+            throw 'Local Bridge maintenance probe timed out.'
+        }
+        if ($child.ExitCode -ne 0) { throw 'Local Bridge maintenance probe failed.' }
+        return $output.GetAwaiter().GetResult().Trim()
+    } finally { $child.Dispose() }
+}
+
+function Assert-MaintenanceActivity([string]$Node, [string]$StateDirectory) {
+    $probe = @'
+import { lstatSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+const state = process.argv[1];
+const checks = [
+  ['tasks.sqlite', "SELECT 1 FROM tasks WHERE state IN ('running','cancelling') LIMIT 1"],
+  ['engineering.sqlite', "SELECT 1 FROM check_runs WHERE state IN ('running','queued','queued_v2') OR json_extract(result,'$.cleanupPending')=1 OR json_extract(result,'$.recoveryPending')=1 OR json_extract(result,'$.workerClosed')=0 LIMIT 1"],
+  ['engineering.sqlite', "SELECT 1 FROM direct_reservations LIMIT 1"],
+];
+let active = false;
+for (const [file, query] of checks) {
+  const path = join(state, file);
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) continue;
+  if (!stat.isFile() || stat.nlink !== 1) process.exit(1);
+  const db = new DatabaseSync(path, { readOnly: true, timeout: 1000 });
+  try { active = Boolean(db.prepare(query).get()) || active; }
+  finally { db.close(); }
+}
+console.log(active ? 'busy' : 'idle');
+'@
+    if ((Invoke-MaintenanceNode $Node @('--input-type=module','-e',$probe,$StateDirectory)) -cne 'idle') {
+        throw 'Active or unreconciled Bridge tasks or checks prevent maintenance.'
+    }
+}
+
+function Assert-MaintenanceIdle([string]$Node, [string]$Target, [string]$StateDirectory) {
+    if ((ManagerRunning) -or @(ClientProcess).Count -or (Get-CimInstance Win32_Process -ErrorAction Stop |
+        Where-Object { $_.CommandLine -and $_.Name -match '^node(\.exe)?$' -and
+            $_.CommandLine.Replace('/','\').IndexOf($Target,[StringComparison]::OrdinalIgnoreCase) -ge 0 })) {
+        throw 'Close the existing managed tunnel and any direct Bridge session before maintenance.'
+    }
+    Assert-MaintenanceActivity $Node $StateDirectory
+}
+
+function Invoke-CandidateMaintenance {
+    if (!$CandidateDirectory -or !$ReceiptSha256) { throw 'Supply the prepared candidate directory and separately reviewed receipt SHA-256.' }
+    $receipt = Read-MaintenanceReceipt $CandidateDirectory $ReceiptSha256
+    $target = Join-Path (Split-Path -Parent $PSScriptRoot) 'plugins\codex-bridge\dist\index.mjs'
+    $addon = Join-Path (Split-Path -Parent $target) 'windows-job-host.node'
+    $candidate = Join-Path $CandidateDirectory 'index.mjs'
+    $backup = $target + '.backup-' + $ReceiptSha256
+    $base = $receipt.baseBundleSha256
+    $next = $receipt.bundleSha256
+    if ((Get-MaintenanceHash $addon) -cne $receipt.addonSha256) { throw 'The installed native addon differs from the candidate build pin.' }
+    $restoring = $Action -eq 'RollbackCandidate'
+    if (!$restoring -and ((Get-MaintenanceHash $candidate) -cne $next -or (Get-MaintenanceHash $target) -cne $base)) {
+        throw 'Stale receipt or changed candidate. Verify the current bundle and prepare a new candidate.'
+    }
+    if ($Action -eq 'PlanCandidate') {
+        [pscustomobject]@{Version=$receipt.bridgeVersion; ReceiptSha256=$ReceiptSha256; Target=$target; BaseMatches=$true}
+        return
+    }
+    if (!$OwnerApproved -or [Console]::IsInputRedirected) { throw 'Use an interactive owner terminal and explicitly approve this receipt.' }
+    if (!$PSCmdlet.ShouldProcess($target, "$Action for $ReceiptSha256")) { return }
+    # Resolve the Node runtime through the existing owner-installed launcher configuration.
+    $config = Join-Path $env:USERPROFILE '.codex/plugins/codex-bridge/mcp.json'
+    $registered = (Get-Content -LiteralPath $config -Raw | ConvertFrom-Json).mcpServers.'codex-bridge'
+    $node = Join-Path (($registered.env.PATH -split ';')[0]) 'node.exe'
+    Assert-MaintenancePath $node $false
+    $state = if ($env:CODEX_BRIDGE_STATE) { $env:CODEX_BRIDGE_STATE }
+        else { Join-Path $env:USERPROFILE '.codex-bridge' }
+    Assert-MaintenancePath $state $true
+    if ($StartAfter) { NeedSavedConfiguration }
+    $exclusive = [Threading.Mutex]::new($false, $mutexName + '-Maintenance')
+    $launchLock = [Threading.Mutex]::new($false, $mutexName)
+    $held = $false
+    $launchHeld = $false
+    try {
+        try { $held = $exclusive.WaitOne(0) } catch [Threading.AbandonedMutexException] { $held = $true }
+        if (!$held) { throw 'Another owner maintenance operation is active.' }
+        try { $launchHeld = $launchLock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $launchHeld = $true }
+        if (!$launchHeld) { throw 'Close the managed tunnel before maintenance.' }
+        Assert-MaintenanceIdle $node $target $state
+        if ($restoring) {
+            if ((Get-MaintenanceHash $target) -cne $base) { Set-MaintenanceBundle $backup $target $next $base '' }
+        } else {
+            try {
+                Set-MaintenanceBundle $candidate $target $base $next $backup
+                $version = (Invoke-MaintenanceNode $node @($target,'maintenance-probe') | ConvertFrom-Json).bridgeVersion
+                if ($version -cne $receipt.bridgeVersion) { throw 'The installed candidate reported a different version.' }
+            } catch {
+                if ((Test-Path -LiteralPath $backup) -and (Get-MaintenanceHash $target) -ceq $next) {
+                    Assert-MaintenanceIdle $node $target $state
+                    Set-MaintenanceBundle $backup $target $next $base ''
+                }
+                throw
+            }
+        }
+        if ($StartAfter) {
+            $launchLock.ReleaseMutex()
+            $launchHeld = $false
+            $started = [DateTime]::UtcNow
+            StartManaged
+            $deadline = $started.AddSeconds(35)
+            do {
+                if ((ManagerRunning) -and (Test-Path -LiteralPath $statusFile -PathType Leaf) -and
+                    (Get-Item -LiteralPath $statusFile).LastWriteTimeUtc -ge $started -and
+                    (Get-Content -LiteralPath $statusFile -Raw).Trim() -ceq 'ready') { return }
+                Start-Sleep -Milliseconds 500
+            } while ([DateTime]::UtcNow -lt $deadline)
+            throw 'The bundle passed its local probe, but connector readiness timed out. Inspect Status or use the pinned rollback once idle.'
+        }
+    } finally {
+        if ($launchHeld) { $launchLock.ReleaseMutex() }
+        if ($held) { $exclusive.ReleaseMutex() }
+        $launchLock.Dispose()
+        $exclusive.Dispose()
+    }
 }
 
 switch ($Action) {
+    { $_ -in 'PlanCandidate','ActivateCandidate','RollbackCandidate' } { Invoke-CandidateMaintenance }
     'Run' { RunWithKey }
     'Status' {
         $managed = ManagerRunning

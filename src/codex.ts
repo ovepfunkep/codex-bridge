@@ -1,7 +1,9 @@
 import { ContentPolicyError, redact } from "./projects.js";
 import { z } from "zod";
 const uuid = z.uuid();
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
+import { finishTree } from "./process-tree.js";
+import { JobProcess, windowsJobLauncher } from "./supervised-process.js";
 import { delimiter, dirname, isAbsolute, join, parse } from "node:path";
 
 export const windows = process.platform === "win32";
@@ -52,6 +54,7 @@ export async function isCodexAvailable() {
 }
 
 export interface Outcome {
+  registeredCheck?: import("./task-check.js").TaskCheckReceipt;
   directChanges?: { changedMainProject: boolean | null; gitConflict?: boolean; recoveryAllowed: boolean; gitBefore?: object; gitAfter?: object; attribution: string };
   accountIdentity?: ReturnType<typeof import("./account.js").accountIdentity>;
   sessionId?: string;
@@ -132,25 +135,10 @@ export function log(event: string, id?: string, status?: string) {
   process.stderr.write(JSON.stringify({ time: new Date().toISOString(), event, id, status }) + "\n");
 }
 
-export function finishTree(pid: number) {
-  if (windows) {
-    const tool = join(env.SYSTEMROOT || "C:\\Windows", "System32", "taskkill.exe");
-    return new Promise<boolean>((resolve) => {
-      execFile(tool, ["/PID", String(pid), "/T", "/F"], { env, windowsHide: true, timeout: 4000 },
-        (error) => resolve(!error));
-    });
-  }
-  try {
-    process.kill(-pid, "SIGKILL");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ESRCH") return Promise.resolve(false);
-  }
-  return Promise.resolve(true);
-}
-
-export function restrictedSettings(cwd: string, write: boolean, exactReadFiles?: string[], liveWriteRoots: string[] = [], liveDeniedPaths: string[] = []) {
-  const entries = exactReadFiles?.map(path => [path, "read"])
-    .concat(liveWriteRoots.map(path => [path, "write"]), liveDeniedPaths.map(path => [path, "deny"])) ?? [[cwd, write ? "write" : "read"]];
+export function restrictedSettings(cwd: string, write: boolean, exactReadFiles?: string[], liveWriteRoots: string[] = [], liveDeniedPaths: string[] = [], taskScratch?: string) {
+  const entries = exactReadFiles === undefined ? [[cwd,write ? "write" : "read"]] :
+    exactReadFiles.map(path => [path,"read"]).concat(liveWriteRoots.map(path => [path,"write"]),liveDeniedPaths.map(path => [path,"deny"]));
+  if (taskScratch) entries.push([taskScratch,"write"]);
   const filesystem = '{":minimal"="read",' + entries.map(([path, mode]) =>
     JSON.stringify(path.replaceAll("\\", "/")) + "=" + JSON.stringify(mode)).join(",") + "}";
   return [
@@ -167,6 +155,14 @@ export function restrictedSettings(cwd: string, write: boolean, exactReadFiles?:
       "shell_environment_policy.set.WINDIR=" + JSON.stringify(env.WINDIR || env.SYSTEMROOT || "C:\\Windows"),
     ] : []),
   ].flatMap((setting) => ["-c", setting]);
+}
+
+export function scratchShellSettings(root: string) {
+  const temp=join(root,"temp"), cache=join(root,"cache");
+  const settings={TEMP:temp,TMP:temp,TMPDIR:temp,XDG_CACHE_HOME:cache,
+    npm_config_cache:join(cache,"npm"),PIP_CACHE_DIR:join(cache,"pip"),UV_CACHE_DIR:join(cache,"uv"),
+    PYTHONPYCACHEPREFIX:join(cache,"python"),PYTEST_ADDOPTS:"-o cache_dir=" + JSON.stringify(join(cache,"pytest").replaceAll("\\","/"))};
+  return Object.entries(settings).flatMap(([name,value])=>["-c","shell_environment_policy.set."+name+"="+JSON.stringify(value)]);
 }
 
 function diagnoseCodexFailure(message: string) {
@@ -192,7 +188,7 @@ function diagnoseCodexFailure(message: string) {
   }
 }
 
-export function runCodex(options: {
+export async function runCodex(options: {
   profile: { home: string };
   cwd: string;
   prompt: string;
@@ -206,24 +202,27 @@ export function runCodex(options: {
   liveWriteRoots?: string[];
   liveDeniedPaths?: string[];
   livePath?: string;
+  taskScratch?: string;
   timeoutMs: number | null;
   assertAccountUnchanged: () => void;
   cancelled: () => boolean;
   progress: (type: string, sessionId?: string, message?: string) => void;
 }): Promise<Outcome> {
   if (process.env.CODEX_BRIDGE_CLI && !isAbsolute(cli)) {
-    return Promise.resolve({ state: "failed", exitCode: null, truncated: false, error: "INVALID_CODEX_PATH" });
+    return { state: "failed", exitCode: null, truncated: false, error: "INVALID_CODEX_PATH" };
   }
+  const launch = await windowsJobLauncher();
   if (options.cancelled()) {
-    return Promise.resolve({ state: "cancelled", exitCode: null, truncated: false, error: "CANCEL_REQUESTED" });
+    return { state: "cancelled", exitCode: null, truncated: false, error: "CANCEL_REQUESTED" };
   }
-  const args = ["--strict-config", ...restrictedSettings(options.cwd, options.write, options.exactReadFiles, options.liveWriteRoots, options.liveDeniedPaths), ...profileStorageArgs(options.profile), "exec", "--ignore-user-config", "--ignore-rules",
+  const args = ["--strict-config", ...restrictedSettings(options.cwd, options.write, options.exactReadFiles, options.liveWriteRoots, options.liveDeniedPaths, options.taskScratch), ...profileStorageArgs(options.profile), "exec", "--ignore-user-config", "--ignore-rules",
     "--skip-git-repo-check", "--json", "--color", "never"];
   if (options.model) args.push("--model", options.model);
   if (options.reasoningEffort) args.push("-c", "model_reasoning_effort=" + JSON.stringify(options.reasoningEffort));
   if (options.inline) args.push("-c", "features.shell_tool=false", "-c", "features.skill_search=false");
   if (options.exactReadFiles) args.push("-c", "shell_environment_policy.set.PYTHONDONTWRITEBYTECODE=\"1\"");
   if (options.livePath) args.push("-c", "shell_environment_policy.set.PATH=" + JSON.stringify(options.livePath));
+  if (options.taskScratch) args.push(...scratchShellSettings(options.taskScratch));
   const environment: NodeJS.ProcessEnv = codexEnvironment(options.profile);
   if (options.repositoryGit) args.push(...repositoryGitSettings(options.repositoryGit, environment));
   if (options.resume) args.push("resume", options.resume);
@@ -231,10 +230,7 @@ export function runCodex(options: {
 
   return new Promise((resolve) => {
     options.assertAccountUnchanged();
-    const child = spawn(cli, args, {
-      cwd: options.cwd, env: environment, stdio: ["pipe", "pipe", "pipe"], shell: false, windowsHide: true,
-      detached: !windows,
-    });
+    const child = launch(cli,args,{ cwd:options.cwd, env:environment });
     const maxLine = 512 * 1024;
     const maxAnswer = 28 * 1024;
     let line = "";
@@ -265,20 +261,23 @@ export function runCodex(options: {
         ? diagnoseCodexFailure(stderr + "\n" + turnError) : undefined;
       if (!ok && !requested) error = diagnostic?.error ?? error ?? "CODEX_DID_NOT_COMPLETE";
       resolve({ state: requested || (ok ? "completed" : "failed"), exitCode: code,
-        sessionId, answer, truncated, error, errorDetail: diagnostic?.errorDetail, usage: measured, durableSession: !!sessionId, reportedReroute });
+        sessionId, answer, truncated, error, errorDetail: error === "CODEX_TERMINATION_UNCONFIRMED"
+          ? (child.exitCode !== null || child.signalCode !== null
+            ? "The launched process exited. Descendant shutdown could not be verified."
+            : "Exit of the launched process and its descendants could not be verified.")
+          : diagnostic?.errorDetail, usage: measured, durableSession: !!sessionId, reportedReroute });
     }
 
     function stop(state: Outcome["state"], reason: string) {
       if (requested) return;
       requested = state;
       error = reason;
-      if (child.pid) {
-        termination = finishTree(child.pid).then((stopped) => {
+      if (child instanceof JobProcess || child.pid) {
+        termination = (child instanceof JobProcess ? child.stop() : finishTree(child)).then((stopped) => {
           if (!stopped) {
             requested = "failed";
             error = "CODEX_TERMINATION_UNCONFIRMED";
           }
-          if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
         });
         watchdog = setTimeout(() => {
           error = "CODEX_TERMINATION_UNCONFIRMED";
@@ -359,9 +358,13 @@ export function runCodex(options: {
       if (stderr.length < 12 * 1024) stderr += chunk.slice(0, 12 * 1024 - stderr.length);
     });
     child.stdin.on("error", () => { /* exit status is reported from close */ });
-    child.on("error", () => { error = "CODEX_SPAWN_FAILED"; });
-    child.on("close", async (code) => {
+    child.on("error", () => { if (!requested) error = "CODEX_SPAWN_FAILED"; });
+    child.on("close", async (code: number | null) => {
       await termination;
+      if (child instanceof JobProcess && !child.shutdownConfirmed) {
+        requested = "failed";
+        error = "CODEX_TERMINATION_UNCONFIRMED";
+      }
       if (line && !requested) onLine(line);
       finish(code);
     });

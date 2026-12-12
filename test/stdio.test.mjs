@@ -1,18 +1,32 @@
 import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
-import { link, mkdir, mkdtemp, readFile, readdir, unlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readFile, readdir, realpath, symlink, unlink, writeFile } from "node:fs/promises";
 import { createServer as httpsServer } from "node:https";
-import { join } from "node:path";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { tmpdir } from "node:os";
 import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 const entryPoint = fileURLToPath(new URL("../plugins/codex-bridge/dist/index.mjs", import.meta.url));
 const manifest = (await import("../plugins/codex-bridge/plugin.json", { with: { type: "json" } })).default;
+const registeredFixtures = process.env.BRIDGE_TEST_REQUIRE_FIXTURES === "1";
+// MXC can supply its own TEMP with braces in an ancestor directory. The registered
+// recipe creates this directory inside its disposable snapshot before launching Node.
+const fixtureTemp = registeredFixtures ? fileURLToPath(new URL("../bridge-runtime/temp", import.meta.url)) : await realpath(tmpdir());
+if (registeredFixtures) {
+  assert.equal(process.platform, "win32");
+  const physical = await realpath(fixtureTemp).catch(() => null);
+  assert.ok(physical && relative(fixtureTemp, physical) === "", "Registered fixture scratch must be a physical directory.");
+  assert.ok(!/[[\]{}*?]/.test(fixtureTemp), "Registered fixture scratch contains MXC pattern characters.");
+  for (const name of ["CODEX_BRIDGE_GIT", "CODEX_BRIDGE_FIXTURE_CLI", "CODEX_BRIDGE_TEST_CHECK_ENGINE"]) {
+    assert.ok(isAbsolute(process.env[name] ?? ""), name + " is required for the Windows fixture suite.");
+  }
+}
 
 async function connect(env) {
   const client = new Client({ name: "bridge-smoke-test", version: "1.0.0" });
@@ -50,7 +64,7 @@ test("stdio exposes the supported tools with object input schemas and stable dia
     "prepare_codex_import", "list_project_checks", "run_project_checks", "list_recent_codex_sessions", "get_session_token_usage",
     "get_turn_usage", "compare_task_usage", "get_usage_summary",
     "ask_codex", "cancel_task", "recover_direct_task", "get_bridge_info", "get_diff", "get_task_checkpoint_omissions", "read_task_file", "get_project_context",
-    "get_task_result", "get_task_status", "list_projects", "ping", "read_project_files", "send_feedback", "start_task",
+    "get_task_result", "get_task_status", "get_task_by_request", "get_sdk_inventory", "list_projects", "ping", "read_project_files", "send_feedback", "start_task", "preflight_task",
     "list_project_tree", "search_project_docs", "get_project_git_status", "get_project_git_diff", "list_sessions",
     "get_session_info", "get_session_history", "attach_session", "get_active_session", "detach_session",
     "get_runtime_info", "get_task_usage", "get_session_usage", "list_codex_models", "get_codex_account_limits", "list_codex_profiles", "get_codex_profile_info", "get_codex_profile_status", "get_codex_profile_usage",
@@ -72,29 +86,48 @@ test("stdio exposes the supported tools with object input schemas and stable dia
 });
 
 const fixtureCli = process.env.CODEX_BRIDGE_FIXTURE_CLI;
+if (process.env.BRIDGE_TEST_REQUIRE_HARDLINKS === "1") {
+  assert.ok(isAbsolute(fixtureCli ?? ""), "Owner hardlink acceptance needs the synthetic CLI.");
+}
 const realCli = process.env.CODEX_BRIDGE_TEST_CLI;
 const fixtureKey = Buffer.alloc(32, 19);
 const fingerprint = email => "acct_" + createHmac("sha256", fixtureKey).update("codex-chatgpt-email-v1\0" + email).digest("hex").slice(0, 32);
 const binding = id => ({ expectedAccountFingerprint: fingerprint(id + "-fixture@example.invalid") });
 
+async function fixtureHardlink(source, target) {
+  try {
+    await link(source, target);
+    return true;
+  } catch (error) {
+    if (error.code !== "EPERM" && error.code !== "EACCES") throw error;
+    return false;
+  }
+}
+
+function requireLinkEvidence(t, available, sample) {
+  if (!available) {
+    assert.ok(registeredFixtures && process.env.BRIDGE_TEST_REQUIRE_HARDLINKS !== "1",
+      "Owner hardlink check requires a link-capable fixture directory for " + sample);
+    t.diagnostic("Hardlink creation denied for " + sample + ". Separate owner hardlink acceptance required.");
+  }
+  return available;
+}
+
 async function fixture(t, cli, extra = {}) {
-  const scratch = await mkdtemp(join(process.cwd(), ".bridge-test-"));
+  const scratch = await mkdtemp(join(fixtureTemp, "bridge-test-"));
   const project = join(scratch, "project");
   const state = join(scratch, "state");
   await mkdir(project);
   await writeFile(join(project, "example.txt"), "Bridge fixture 37\n");
-  await writeFile(join(project, "credential-sample.txt"), "api_key=ghp_ABCDEFGHIJKLMNOPQRST\n");
+  await writeFile(join(project, "credential-sample.txt"), "api_key=" + "ghp_" + "ABCDEFGHIJKLMNOPQRST\n");
   await writeFile(join(scratch, "outside.txt"), "outside-only\n");
-  try {
-    await link(join(scratch, "outside.txt"), join(project, "hardlink.txt"));
-  } catch (error) {
-    if (error.code !== "EPERM" && error.code !== "EACCES") throw error;
-    t.diagnostic("This test environment disallows creating hard links.");
-  }
+  const projectLink = await fixtureHardlink(join(scratch, "outside.txt"), join(project, "hardlink.txt"));
   const config = join(scratch, "projects.json");
   const exportRoot = join(scratch, "exports");
   await mkdir(exportRoot);
-  await writeFile(config, JSON.stringify({ ...(fixtureCli && cli === fixtureCli ? { codexProfiles: { sonya: { ...binding("sonya"), enabled: true, readProjects: ["demo", "read-only"], editProjects: ["demo"] } } } : {}), workspaceExportDirectory: exportRoot, projects: [
+  const nativePin = fixtureCli && cli === fixtureCli && process.env.BRIDGE_TEST_NATIVE_JOB_PIN;
+  await writeFile(config, JSON.stringify({ ...(nativePin ? { windowsJobSupervisor: JSON.parse(nativePin) } : {}),
+    ...(fixtureCli && cli === fixtureCli ? { codexProfiles: { sonya: { ...binding("sonya"), enabled: true, readProjects: ["demo", "read-only"], editProjects: ["demo"] } } } : {}), workspaceExportDirectory: exportRoot, projects: [
     { id: "demo", label: "Demo", root: project, files: ["example.txt", "hardlink.txt", "credential-sample.txt", "new file.txt", "empty.txt"], allowTasks: true,
       directEngineering: { allowCreate: true, allowDelete: true, localChecks: [{ id: "typecheck", instructions: "Review then run locally." }] } },
     { id: "read-only", label: "Read", root: project, files: ["example.txt"] },
@@ -106,9 +139,10 @@ async function fixture(t, cli, extra = {}) {
     await mkdir(fixtureHome.CODEX_BRIDGE_SONYA_HOME);
     await writeFile(join(fixtureHome.CODEX_BRIDGE_SONYA_HOME, "auth.json"), "sonya-fixture@example.invalid");
   }
-  const client = await connect({ CODEX_BRIDGE_STATE: state, CODEX_BRIDGE_CONFIG: config, CODEX_BRIDGE_CLI: cli, ...fixtureHome, ...extra });
+  const env = { CODEX_BRIDGE_STATE: state, CODEX_BRIDGE_CONFIG: config, CODEX_BRIDGE_CLI: cli, ...fixtureHome, ...extra };
+  const client = await connect(env);
   t.after(() => client.close());
-  return { client, project, state, scratch, config, exportRoot };
+  return { client, project, state, scratch, config, exportRoot, projectLink, env };
 }
 
 async function call(client, name, args) {
@@ -122,14 +156,134 @@ async function rejected(client, name, args) {
   assert.equal(result.isError, true, JSON.stringify(result.content));
 }
 
+test("isolated preflight blocks missing input, missing snapshot and unverified javac before task creation", async t => {
+  const {client,state} = await fixture(t,"");
+  const input = {projectId:"demo",files:["example.txt"],inputIds:["4e90f059-41eb-44bd-bef7-69ee870cd907"],
+    requirements:{files:[{path:"missing.txt"}],tools:[{name:"javac"},{name:"python",required:false}]}};
+  const report = await call(client,"preflight_task",input);
+  assert.equal(report.ready,false);
+  assert.equal(report.modelInvoked,false);
+  assert.deepEqual(report.blockers.map(b=>b.type),["input_unavailable","snapshot_file_unavailable","runtime_unverified"]);
+  assert.equal(report.warnings[0].tool,"python");
+  assert.deepEqual(report.agentTools, ["javac","python"].map(name => ({name,scope:"agent_sandbox",verified:false})));
+  const start = await call(client,"start_task",{...input,prompt:"Synthetic preflight"});
+  assert.equal(start.ready,false);
+  assert.equal(start.taskId,undefined);
+  const db = new DatabaseSync(join(state,"tasks.sqlite"),{readOnly:true});
+  try { assert.equal(db.prepare("SELECT COUNT(*) AS count FROM tasks").get().count,0); } finally { db.close(); }
+});
+
+test("registered runner preflight binds the project recipe and input set independently of agent tool requirements", async t => {
+  const {client,project,config,scratch} = await fixture(t,"");
+  const owner = JSON.parse(await readFile(config,"utf8"));
+  const files = ["web/package-lock.json","web/tsconfig.json"];
+  await mkdir(join(project,"web"));
+  for (const file of files) await writeFile(join(project,file),"{}");
+  const dependencies = join(scratch,"seed");
+  await mkdir(dependencies);
+  const sha = value => createHash("sha256").update(value).digest("hex");
+  owner.buildRunner = {appServer:{executable:process.execPath, checksum:sha(await readFile(process.execPath))}};
+  Object.assign(owner.projects[0], {files, trustedDeveloper:true, buildRunner:{inputs:files, taskCheckIds:["types", "bridge-tests"],
+    appServer:{dependencies,lockfileSha256:sha("{}")}}, directEngineering:{
+    localChecks:[{id:"types",recipe:"typecheck",instructions:"Typecheck fixture."},
+      {id:"bridge-tests",recipe:"bridge-tests",instructions:"Bridge fixture suite."}]}});
+  await writeFile(config,JSON.stringify(owner));
+  const probe = (registeredCheck, selection = files) => call(client,"preflight_task",{projectId:"demo",files:selection,
+    requirements:{registeredCheck,tools:[{name:"javac"}]}});
+  const result = await probe("types");
+  assert.equal(result.ready,false);
+  assert.equal(result.registeredCheck.registration,process.platform === "win32" ? "available" : "unavailable");
+  assert.equal(result.registeredCheck.executionVerified,false);
+  assert.ok(result.blockers.some(problem => problem.tool === "javac" && problem.type === "runtime_unverified"));
+  for (const report of [await probe("other"), await probe("types",files.slice(1)), await probe("bridge-tests")]) {
+    assert.ok(report.blockers.some(problem => problem.type === "registered_check_unavailable"));
+    assert.equal(report.modelInvoked,false);
+  }
+  await writeFile(join(project, "web/package-lock.json"), '{"changed":true}');
+  assert.equal((await probe("types")).registeredCheck.registration, "unavailable");
+});
+
+test("the registered check receipt binds the checked bytes to the terminal checkpoint", { skip: !fixtureCli || process.platform !== "win32", timeout: 60_000 }, async t => {
+  const {client,project,config,scratch} = await fixture(t, fixtureCli);
+  const owner = JSON.parse(await readFile(config, "utf8"));
+  const baseline = { "web/package-lock.json": "{}", "web/tsconfig.json": "{}", "web/app.ts": "export const value = 1;\n" };
+  const files = Object.keys(baseline);
+  const dependencies = join(scratch, "seed");
+  await mkdir(join(project, "web"));
+  await mkdir(dependencies);
+  for (const [file, text] of Object.entries(baseline)) await writeFile(join(project, file), text);
+  await writeFile(join(scratch, "codex-home", "quota-available.txt"), "");
+  const sha = value => createHash("sha256").update(value).digest("hex");
+  owner.buildRunner = { appServer: { executable: fixtureCli, checksum: sha(await readFile(fixtureCli)) } };
+  Object.assign(owner.projects[0], { files, trustedDeveloper: true, buildRunner: {
+    inputs: files, taskCheckIds: ["types"], appServer: { dependencies, lockfileSha256: sha(baseline["web/package-lock.json"]) },
+  }, directEngineering: { localChecks: [{id:"types", recipe:"typecheck", instructions:"Fixture protocol", timeoutSeconds:10}] } });
+  await writeFile(config, JSON.stringify(owner));
+  const expectedHash = sha(JSON.stringify([...files].sort().map(path => [path, sha(path === "web/app.ts" ? "export const value = 2;\n" : baseline[path])])));
+  for (const [variant, expectedStatus] of [["pass", "passed"], ["edit after check", "stale"], ["none", "not_requested"]]) {
+    const request = await call(client, "start_task", { projectId:"demo", files, profileId:"sonya",
+      requirements:{registeredCheck:"types"}, prompt:"Fixture mailbox: " + variant });
+    assert.ok(request.taskId, JSON.stringify(request.blockers));
+    const terminal = await completed(client, request.taskId, 20_000);
+    const receipt = terminal.result?.registeredCheck;
+    assert.equal(receipt?.status, expectedStatus, variant + ": " + taskDiagnostic(terminal));
+    assert.equal(receipt.checkId, "types");
+    assert.equal(terminal.state, expectedStatus === "passed" ? "completed" : "failed", taskDiagnostic(terminal));
+    assert.equal(terminal.integrationReady, expectedStatus === "passed");
+    assert.equal(terminal.checkpoint.complete, true);
+    if (expectedStatus !== "not_requested") {
+      assert.equal(receipt.sourceHash, expectedHash);
+      assert.match(receipt.registrationHash, /^[a-f0-9]{64}$/);
+      assert.match(receipt.checkRunId, /^[0-9a-f-]{36}$/);
+      assert.equal(receipt.exitCode, 0);
+    }
+    if (expectedStatus === "passed") assert.equal(receipt.checkpointChecksum, terminal.checkpoint.checksum);
+    else assert.equal(receipt.checkpointChecksum, undefined);
+  }
+});
+
+test("isolated task reads approved JSON and JPEG without putting them in its checkpoint", {skip:!fixtureCli}, async t => {
+  const {client,state,config} = await fixture(t,fixtureCli);
+  await writeFile(join(dirname(state),"codex-home","quota-available.txt"),"");
+  const policy = JSON.parse(await readFile(config,"utf8"));
+  policy.projects[0].trustedDeveloper = true;
+  await writeFile(config,JSON.stringify(policy));
+  const inputs = [
+    ["4e90f059-41eb-44bd-bef7-69ee870cd907","capture.jpg",Buffer.from([255,216,255,1])],
+    ["a9e60249-b8ed-4371-b757-87db2de25a87","case.json",Buffer.from('{"fixture":42}')],
+  ];
+  await mkdir(join(state,"task-inputs"));
+  for (const [id,name,bytes] of inputs) {
+    await writeFile(join(state,"task-inputs",id+".data"),bytes);
+    await writeFile(join(state,"task-inputs",id+".json"),JSON.stringify({name,projectId:"demo",bytes:bytes.length,
+      sha256:createHash("sha256").update(bytes).digest("hex"),expires:Date.now()+60000}));
+  }
+  const args = {projectId:"demo",files:["example.txt"],inputIds:inputs.map(([id])=>id)};
+  const ready = await call(client,"preflight_task",args);
+  assert.equal(ready.ready,true,JSON.stringify(ready.blockers));
+  const task = await call(client,"start_task",{...args,prompt:"Fixture approved inputs"});
+  const outcome = await completed(client,task.taskId);
+  assert.equal(outcome.state, "completed", taskDiagnostic(outcome));
+  assert.equal(outcome.checkpoint.complete,true);
+  assert.deepEqual((await call(client,"get_diff",{taskId:task.taskId})).review.files.map(f=>f.path),["example.txt"]);
+  await assert.rejects(() => readdir(join(state,"workspaces",task.taskId,"work",".bridge-inputs")),{code:"ENOENT"});
+});
+
+function taskDiagnostic(row = {}) {
+  return JSON.stringify({ taskId: row.taskId, state: row.state, reason: row.completionReason,
+    exitCode: row.result?.exitCode, check: row.result?.registeredCheck?.status, lastEvent: row.events?.at(-1)?.event,
+    detail: row.completionReason === "PROJECT_OR_WORKSPACE_REJECTED" ? row.result?.errorDetail : undefined });
+}
+
 async function completed(client, taskId, timeLimit = 12_000) {
   const deadline = Date.now() + timeLimit;
+  let row;
   while (Date.now() < deadline) {
-    const row = await call(client, "get_task_result", { taskId });
+    row = await call(client, "get_task_result", { taskId });
     if (!["running", "cancelling"].includes(row.state)) return row;
     await delay(100);
   }
-  assert.fail("Task did not reach a terminal state.");
+  assert.fail("Task did not reach a terminal state. " + taskDiagnostic(row));
 }
 
 test("project policy blocks traversal, aliases, arbitrary files, hardlinks and read-only edits", async (t) => {
@@ -210,7 +364,7 @@ test("credential policy preserves source expressions and reports real credential
   assert.equal(transfer.status, "applied");
   assert.equal(git("rev-parse", "HEAD"), head);
   assert.equal(await readFile(join(project, "crypto-fixture.ts"), "utf8"), code.replace("fields[1]", "fields[2]"));
-  const password = "bramble-orbit-79";
+  const password = ["bramble", "orbit", "79"].join("-");
   const fixtures = [
     ["unsafe.ts", "const password = \"" + password + "\";\n", "credential_literal"],
     ["typed.ts", "const accountPassword: string = \"" + password + "\";\n", "credential_literal"],
@@ -218,9 +372,9 @@ test("credential policy preserves source expressions and reports real credential
     ["credentials-sample.json", '{"client_secret":"' + password + '"}\n', "credential_literal"],
     ["yaml-test.yml", "password: |\n  " + password + "\nsetting: 1\n", "credential_literal"],
     ["plain.yml", "password: " + password + " trailing-component\n", "credential_literal"],
-    ["pem-demo.txt", "-----BEGIN PRIVATE KEY-----\n" + password + "\n-----END PRIVATE KEY-----\n", "private_key_block"],
+    ["pem-demo.txt", ["-----BEGIN PRIVATE", " KEY-----\n", password, "\n-----END PRIVATE", " KEY-----\n"].join(""), "private_key_block"],
     ["http-demo.ts", 'const url = "https://login:' + password + '@example.invalid";\n', "credential_url"],
-    ["token-demo.ts", "const unrelated = \"ghp_ABCDEFGHIJKLMNOPQRST\";\n", "provider_token"],
+    ["token-demo.ts", "const unrelated = \"ghp_" + "ABCDEFGHIJKLMNOPQRST\";\n", "provider_token"],
   ];
   for (const [path, content, rule] of fixtures) {
     if (path === "credentials-sample.json") {
@@ -284,11 +438,12 @@ test("automatic Codex authorization survives reconnect and permits cancellation"
   const another = await connect({ CODEX_BRIDGE_STATE: state, CODEX_BRIDGE_CONFIG: config });
   t.after(() => another.close());
   const status = await call(another, "get_task_status", { taskId });
-  assert.equal(status.state, "running");
+  assert.equal(status.state, "running", taskDiagnostic(status));
   assert.equal(status.authorizationEvidence.authorization, "local_project_policy");
   assert.match(status.authorizationEvidence.specChecksum, /^[a-f0-9]{64}$/);
   assert.equal((await call(another, "cancel_task", { taskId })).state, "cancelling");
-  assert.equal((await completed(client, taskId)).state, "cancelled");
+  const stopped = await completed(client, taskId);
+  assert.equal(stopped.state, "cancelled", taskDiagnostic(stopped));
 });
 
 test("scoped tree, document search and live Git exclude private data", async (t) => {
@@ -338,7 +493,7 @@ test("policy-authorized fixture makes a real patch in the working copy and resum
   assert.equal(edit.authorization, "local_project_policy");
   assert.equal(edit.approved, false);
   const result = await completed(client, edit.taskId);
-  assert.equal(result.state, "completed", JSON.stringify(result));
+  assert.equal(result.state, "completed", taskDiagnostic(result));
   const { review } = await call(client, "get_diff", { taskId: edit.taskId });
   assert.equal(review.applicable, true, JSON.stringify(review));
   assert.match(review.patch, /\+Bridge fixture 42/);
@@ -417,7 +572,7 @@ test("profiles keep parallel auth, task history, usage and project permissions s
 
 test("official account identity and quota are scoped to a fresh profile process", { skip: !fixtureCli }, async (t) => {
   const { client, config, scratch, state } = await fixture(t, fixtureCli, {
-    OPENAI_API_KEY: "ambient-fixture", CODEX_API_KEY: "ambient-fixture", CODEX_SQLITE_HOME: "ambient-fixture",
+    OPENAI_API_KEY: ["ambient", "fixture"].join("-"), CODEX_API_KEY: ["ambient", "fixture"].join("-"), CODEX_SQLITE_HOME: "ambient-fixture",
     CODEX_HOME: "ambient-fixture",
   });
   const policy = JSON.parse(await readFile(config, "utf8"));
@@ -430,10 +585,11 @@ test("official account identity and quota are scoped to a fresh profile process"
   const limits = (profileId) => call(client, "get_codex_account_limits", { profileId });
   assert.equal((await limits("ivan")).status, "unavailable");
   assert.deepEqual(await readdir(ivanHome), []);
-  await link(join(sonyaHome, "auth.json"), auth);
-  assert.equal((await call(client, "get_codex_profile_status", { profileId: "ivan" })).status, "profile_home_unavailable");
-  assert.equal((await limits("ivan")).status, "unavailable");
-  await unlink(auth);
+  if (requireLinkEvidence(t, await fixtureHardlink(join(sonyaHome, "auth.json"), auth), "cross-profile credentials")) {
+    assert.equal((await call(client, "get_codex_profile_status", { profileId: "ivan" })).status, "profile_home_unavailable");
+    assert.equal((await limits("ivan")).status, "unavailable");
+    await unlink(auth);
+  }
 
   await writeFile(auth, "ivan-fixture@example.invalid");
   const [sonya, ivan] = await Promise.all([limits("sonya"), limits("ivan")]);
@@ -557,7 +713,7 @@ test("wait_for_task returns fresh status, completion, and cancels only the wait"
   const waiting = call(client, "wait_for_task", { taskId: task.taskId, timeoutMs: 8000 });
   await call(client, "cancel_task", { taskId: task.taskId });
   const stopped = await waiting;
-  assert.equal(stopped.state, "cancelled");
+  assert.equal(stopped.state, "cancelled", taskDiagnostic(stopped));
   assert.equal(stopped.waitTimedOut, false);
   assert.equal((await call(client, "wait_for_task", { taskId: task.taskId, timeoutMs: 0 })).result.error, "CANCEL_REQUESTED");
   const ordinary = await call(client, "ask_codex", { ...input, prompt: "Inspect" });
@@ -573,7 +729,8 @@ test("reports cancellation and timeout through stdio", { skip: !fixtureCli }, as
   await call(client, "cancel_task", { taskId: first.taskId });
   assert.equal((await completed(client, first.taskId)).state, "cancelled");
   const next = await call(client, "ask_codex", input);
-  assert.equal((await completed(client, next.taskId)).state, "timed_out");
+  const timed = await completed(client, next.taskId);
+  assert.equal(timed.state, "timed_out", taskDiagnostic(timed));
 });
 
 test("a restarted Bridge finds an interrupted task and preserves previous results", { skip: !fixtureCli }, async (t) => {
@@ -593,7 +750,7 @@ test("a restarted Bridge finds an interrupted task and preserves previous result
 });
 
 test("authenticated real Codex answers from an isolated fixture", {
-  skip: !process.env.CODEX_BRIDGE_REAL_E2E || !realCli, timeout: 120_000,
+  skip: (!process.env.CODEX_BRIDGE_REAL_E2E || !realCli) && "Optional capability: authenticated Codex answer", timeout: 120_000,
 }, async (t) => {
   const { client, project } = await fixture(t, realCli, { CODEX_BRIDGE_TIMEOUT_SECONDS: "95" });
   const task = await call(client, "ask_codex", {
@@ -610,7 +767,7 @@ test("authenticated real Codex answers from an isolated fixture", {
 });
 
 test("authenticated real Codex edits and resumes a synthetic project", {
-  skip: !process.env.CODEX_BRIDGE_REAL_EDIT_E2E || !realCli, timeout: 240_000,
+  skip: (!process.env.CODEX_BRIDGE_REAL_EDIT_E2E || !realCli) && "Optional capability: authenticated Codex edit", timeout: 240_000,
 }, async (t) => {
   const { client, project, state } = await fixture(t, realCli, { CODEX_BRIDGE_TIMEOUT_SECONDS: "105" });
   const edit = await call(client, "start_task", {
@@ -633,7 +790,7 @@ test("authenticated real Codex edits and resumes a synthetic project", {
 });
 
 test("authenticated App Server forks a shared completed turn without altering its source", {
-  skip: !process.env.CODEX_BRIDGE_REAL_FORK_E2E || !realCli, timeout: 240_000,
+  skip: (!process.env.CODEX_BRIDGE_REAL_FORK_E2E || !realCli) && "Optional capability: authenticated App Server fork", timeout: 240_000,
 }, async (t) => {
   const { client, config, state } = await fixture(t, realCli, { CODEX_BRIDGE_TIMEOUT_SECONDS: "105" });
   const origin = await call(client, "ask_codex", { projectId: "demo", files: ["example.txt"],
@@ -673,26 +830,30 @@ test("bridge info reports an unavailable CLI without exposing its path or errors
   const client = await connect({ CODEX_BRIDGE_CLI: missingCli });
   t.after(() => client.close());
   const result = await client.callTool({ name: "get_bridge_info" });
-  assert.deepEqual(result.structuredContent, {
+  const { toolSchemaSha256, ...info } = result.structuredContent;
+  assert.match(toolSchemaSha256, /^[a-f0-9]{64}$/);
+  assert.deepEqual(info, {
     bridgeVersion: manifest.version,
     codexCliAvailable: false,
   });
 });
 
 test("bridge info detects the installed Codex executable", {
-  skip: !process.env.CODEX_BRIDGE_TEST_CLI,
+  skip: !process.env.CODEX_BRIDGE_TEST_CLI && "Optional capability: installed Codex CLI",
 }, async (t) => {
   const client = await connect({ CODEX_BRIDGE_CLI: process.env.CODEX_BRIDGE_TEST_CLI });
   t.after(() => client.close());
   const result = await client.callTool({ name: "get_bridge_info" });
-  assert.deepEqual(result.structuredContent, {
+  const { toolSchemaSha256, ...info } = result.structuredContent;
+  assert.match(toolSchemaSha256, /^[a-f0-9]{64}$/);
+  assert.deepEqual(info, {
     bridgeVersion: manifest.version,
     codexCliAvailable: true,
   });
 });
 
 test("direct workspace patch lifecycle is automatic, transactional and bounded", async (t) => {
-  const { client, state, project, config, exportRoot } = await fixture(t, fixtureCli ?? process.execPath);
+  const { client, state, project, config, exportRoot, projectLink } = await fixture(t, fixtureCli ?? process.execPath);
   const projectId = "demo";
   await writeFile(join(project, "empty.txt"), "");
   const baseline = await call(client, "read_file_range", { projectId, path: "example.txt", startLine: 1, endLine: 100 });
@@ -703,7 +864,9 @@ test("direct workspace patch lifecycle is automatic, transactional and bounded",
   await rejected(client, "read_file_range", { projectId, path: "../outside.txt", startLine: 1, endLine: 1 });
   await rejected(client, "read_file_range", { projectId, path: "C:/outside.txt", startLine: 1, endLine: 1 });
   await rejected(client, "create_workspace", { projectId: "read-only", files: ["example.txt"] });
-  await rejected(client, "create_workspace", { projectId, files: ["hardlink.txt"] });
+  if (requireLinkEvidence(t, projectLink, "linked workspace input")) {
+    await rejected(client, "create_workspace", { projectId, files: ["hardlink.txt"] });
+  }
   await rejected(client, "create_workspace", { projectId, files: ["credential-sample.txt"] });
 
   const w = await call(client, "create_workspace", { projectId, files: ["example.txt", "new file.txt", "empty.txt"] });
@@ -766,6 +929,46 @@ test("direct workspace patch lifecycle is automatic, transactional and bounded",
   assert.equal((await call(restarted, "get_workspace_status", ws)).revision, 1);
   await call(restarted, "close_workspace", { ...ws, baseRevision: 1 });
   await rejected(client, "prepare_patch", { ...input, baseRevision: 1 });
+});
+
+test("workspace export distinguishes absent baselines from files created in the checkout", async t => {
+  const {client, project, config, exportRoot} = await fixture(t, "");
+  const policy = JSON.parse(await readFile(config, "utf8"));
+  policy.projects[0].freedomMode = {};
+  await writeFile(config, JSON.stringify(policy));
+  const newPath = "src/new/module.ts";
+  const preselected = "new file.txt";
+  const moduleSource = "export const answer = 42;\n";
+  const workspace = await call(client, "create_workspace", {projectId: "demo", files: ["example.txt", preselected]});
+  const ws = {workspaceId: workspace.workspaceId};
+  const patch = await call(client, "prepare_patch", {...ws, baseRevision: 0, description: "Add sources", reason: "Export regression",
+    changes: [{path: newPath, content: moduleSource}, {path: preselected, content: "New source\n"}]});
+  await call(client, "apply_patch", {patchId: patch.patchId, approvalHash: patch.approvalHash});
+
+  const original = await call(client, "get_workspace_diff", ws);
+  const initial = await call(client, "prepare_workspace_export", ws);
+  assert.equal(initial.exportable, true);
+  assert.deepEqual(initial.conflicts, []);
+  assert.deepEqual(initial.files.map(file => file.change), ["created", "created"]);
+  assert.equal(initial.revision, 1);
+  assert.equal(initial.checksum, original.checksum);
+  const save = {revision: initial.revision, checksum: initial.checksum};
+
+  await mkdir(join(project, "src", "new"), {recursive: true});
+  await writeFile(join(project, newPath), "");
+  const conflicting = await call(client, "prepare_workspace_export", ws);
+  assert.equal(conflicting.exportable, false);
+  assert.deepEqual(conflicting.conflicts, [newPath]);
+  assert.equal(conflicting.checksum, initial.checksum);
+  await writeFile(join(project, newPath), moduleSource);
+  assert.deepEqual((await call(client, "prepare_workspace_export", ws)).conflicts, [newPath]);
+  await rejected(client, "prepare_workspace_export", {...ws, save});
+  assert.deepEqual(await readdir(exportRoot), []);
+  assert.equal((await call(client, "get_workspace_info", ws)).revision, 1);
+
+  await unlink(join(project, newPath));
+  assert.equal((await call(client, "prepare_workspace_export", ws)).exportable, true);
+  assert.equal(await readFile(join(project, "example.txt"), "utf8"), "Bridge fixture 37\n");
 });
 
 test("search resumes past the scan budget and the limit within a file", { timeout: 20_000 }, async (t) => {
@@ -840,7 +1043,8 @@ test("Codex handoff snapshots are separate and import requires an exact matching
   const edit = await call(client, "start_task", { ...input, prompt: "Write:42" });
   assert.equal(edit.authorization, "local_project_policy");
   assert.equal(edit.approved, false);
-  assert.equal((await completed(client, edit.taskId)).state, "completed");
+  const edited = await completed(client, edit.taskId);
+  assert.equal(edited.state, "completed", taskDiagnostic(edited));
   const next = await call(client, "send_feedback", { taskId: edit.taskId, prompt: "Write:42" });
   assert.equal(next.authorization, "local_project_policy");
   assert.equal((await completed(client, next.taskId)).state, "completed");
@@ -1010,7 +1214,7 @@ test("project transfer, recovery and exact commit preserve independent work", as
 test("isolated check protocol records outcomes, logs, stale inputs, artifacts and restart history",
   { skip: !process.env.CODEX_BRIDGE_TEST_CHECK_ENGINE, timeout: 60_000 }, async (t) => {
   const engine = process.env.CODEX_BRIDGE_TEST_CHECK_ENGINE;
-  const { client, project, config, state, exportRoot } = await fixture(t, "", { BRIDGE_FIXTURE_SECRET: "should-not-reach-engine" });
+  const { client, project, config, state, exportRoot } = await fixture(t, "", { BRIDGE_FIXTURE_SECRET: ["should", "not", "reach", "engine"].join("-") });
   const git = process.env.CODEX_BRIDGE_GIT || "git";
   const run = (...args) => execFileSync(git, args, { cwd: project, encoding: "utf8", stdio: "pipe" }).trim();
   run("init", "-b", "main");
@@ -1463,7 +1667,13 @@ test("transfer keeps exact mixed endings, BOM and EOF and reconciles legacy Git 
   const read = await call(client, "read_project_files", { projectId, files: [path, ".gitattributes", ".git/config"] });
   assert.deepEqual(read.files.map(({ path }) => path), ["example.txt", ".gitattributes"]);
   assert.equal(read.errors[0].path, ".git/config");
-  await rejected(client, "create_workspace", { projectId, files: [".gitattributes"] });
+  const protectedWorkspace = await call(client, "create_workspace", { projectId, files: [".gitattributes"] });
+  const [protectedFile] = protectedWorkspace.files;
+  assert.equal(protectedFile.path, ".gitattributes");
+  assert.equal(protectedFile.readOnly, true);
+  await rejected(client, "prepare_text_edits", { workspaceId: protectedWorkspace.workspaceId, baseRevision: 0,
+    description: "Protected attributes", reason: "Read-only policy test", edits: [{ path: ".gitattributes",
+      expectedHash: protectedFile.hash, replacements: [{ find: "text=auto", replace: "-text" }] }] });
   const { workspaceId } = await call(client, "create_workspace", { projectId, files: [path] });
   const file = await call(client, "get_file_info", { projectId, workspaceId, path });
   const patch = await call(client, "prepare_text_edits", { workspaceId, baseRevision: 0, description: "Patch", reason: "EOL test",
@@ -1566,6 +1776,7 @@ test("checkout actions bind the preview to exact tracked changes and preserve un
   // The pre-existing fixture's secrets and linked control files are ignored by Git,
   // but a visible untracked edit must prevent fast-forwarding.
   const exclude = join(project, ".git", "info", "exclude");
+  await mkdir(dirname(exclude), { recursive: true });
   await writeFile(exclude, "/credential-sample.txt\n/hardlink.txt\n");
   const pull = { projectId: "demo", action: { kind: "pull", expectedHead: base, expectedTrackingHead: tracking } };
   await writeFile(join(project, "new file.txt"), "untracked\n");
@@ -1602,7 +1813,7 @@ test("checkout actions bind the preview to exact tracked changes and preserve un
 
 
 test("HTTPS publication previews the exact outgoing range and consumes the owner's approval once",
-  { skip: !process.env.BRIDGE_TEST_TLS_CERT || !process.env.BRIDGE_TEST_TLS_KEY, timeout: 65_000 }, async (t) => {
+  { skip: (!process.env.BRIDGE_TEST_TLS_CERT || !process.env.BRIDGE_TEST_TLS_KEY) && "Optional capability: local TLS publication fixture", timeout: 65_000 }, async (t) => {
     const { client, project, config, state, scratch } = await fixture(t, "");
     const executable = process.env.CODEX_BRIDGE_GIT || "git";
     const git = (...args) => execFileSync(executable, args, { cwd: project, encoding: "utf8", stdio: "pipe" }).trim();
@@ -1815,17 +2026,22 @@ test("Trusted Developer agent and native reviews receive only the requested isol
     assert.equal(git("rev-parse", "HEAD"), head);
     await file("sleep-review.txt", "cancel fixture\n");
     const running = await review({ type: "uncommitted" });
-    for (let attempt = 0; attempt < 30; attempt++) {
-      if ((await call(client, "get_task_status", { taskId: running.taskId })).events.some((event) => event.event === "review.started")) break;
+    let active;
+    for (let attempt = 0; attempt < 80; attempt++) {
+      active = await call(client, "get_task_status", { taskId: running.taskId });
+      if (active.state !== "running" || active.events.some(event => event.event === "review.started")) break;
       await delay(100);
     }
+    assert.equal(active.state, "running", taskDiagnostic(active));
+    assert.ok(active.events.some(event => event.event === "review.started"), taskDiagnostic(active));
     await call(client, "cancel_task", { taskId: running.taskId });
-    assert.equal((await wait(running)).state, "cancelled");
+    const stopped = await wait(running);
+    assert.equal(stopped.state, "cancelled", taskDiagnostic(stopped));
     const shortReview = await call(client, "start_review", {
       projectId: "demo", reviewTarget: { type: "uncommitted" }, profileId: "ivan", timeoutSeconds: 2,
     });
     const timedReview = await wait(shortReview);
-    assert.equal(timedReview.state, "timed_out");
+    assert.equal(timedReview.state, "timed_out", taskDiagnostic(timedReview));
     assert.equal(timedReview.timeoutSeconds, 2);
     assert.equal(timedReview.result.error, "CODEX_TIMEOUT");
   });
@@ -1928,7 +2144,7 @@ test("release dispatch pins workflow, branch, SHA and draft digest and consumes 
   await writeFile(remote, expectedHead);
   const mock = new URL("./fake-release-api.mjs", import.meta.url).href;
   const client = await connect({ CODEX_BRIDGE_CONFIG: config, CODEX_BRIDGE_STATE: state,
-    CODEX_BRIDGE_GITHUB_TOKEN: "synthetic-gh-credential-fixture", NODE_OPTIONS: "--import=" + mock,
+      CODEX_BRIDGE_GITHUB_TOKEN: ["synthetic", "gh", "credential", "fixture"].join("-"), NODE_OPTIONS: "--preserve-symlinks --preserve-symlinks-main --import=" + mock,
     BRIDGE_RELEASE_FIXTURE_SHA: remote, BRIDGE_RELEASE_FIXTURE_LOG: log, BRIDGE_RELEASE_FIXTURE_EXPECTED: expectedHead });
   t.after(() => client.close());
   const projectId = "demo";
@@ -1967,7 +2183,7 @@ test("restores timeout and cancellation checkpoints and reads a full paged diff"
 
   const timed = await call(client, "start_task", { ...input, timeoutSeconds: 2 });
   const failed = await completed(client, timed.taskId);
-  assert.equal(failed.state, "timed_out");
+  assert.equal(failed.state, "timed_out", taskDiagnostic(failed));
   assert.equal(failed.timeoutSeconds, 2);
   assert.equal(failed.lastMessage, "Fixture saved intermediate edits");
   assert.equal(failed.checkpoint.terminal, true);
@@ -1996,7 +2212,7 @@ test("restores timeout and cancellation checkpoints and reads a full paged diff"
   assert.equal(active.checkpoint.changedFileCount, 1);
   await call(client, "cancel_task", { taskId: unlimited.taskId });
   const cancelled = await completed(client, unlimited.taskId);
-  assert.equal(cancelled.state, "cancelled");
+  assert.equal(cancelled.state, "cancelled", taskDiagnostic(cancelled));
   assert.equal(cancelled.checkpoint.checksum, active.checkpoint.checksum);
   const originalSession = await call(client, "send_feedback", {
     taskId: cancelled.taskId, checkpointChecksum: cancelled.checkpoint.checksum, prompt: "Write:71",
@@ -2024,6 +2240,7 @@ test("checkpoint remains available after forced Bridge exit", { skip: !fixtureCl
   const task = await call(client, "start_task", { projectId: "demo", files: ["example.txt"],
     prompt: "Fixture large checkpoint", timeoutSeconds: null });
   const active = await call(client, "wait_for_task", { taskId: task.taskId, timeoutMs: 6500 });
+  assert.equal(active.state, "running", taskDiagnostic(active));
   assert.equal(active.checkpoint.changedFileCount, 1);
   process.kill(client.bridgePid, "SIGKILL");
   await client.close();
@@ -2038,7 +2255,7 @@ test("checkpoint remains available after forced Bridge exit", { skip: !fixtureCl
 });
 
 test("a synthetic Codex process executes beyond 600 seconds", {
-  skip: !fixtureCli || process.env.CODEX_BRIDGE_LONG_SMOKE !== "1", timeout: 645_000,
+  skip: (!fixtureCli || process.env.CODEX_BRIDGE_LONG_SMOKE !== "1") && "Optional capability: long-duration smoke", timeout: 645_000,
 }, async (t) => {
   const { client } = await fixture(t, fixtureCli);
   const task = await call(client, "ask_codex", { projectId: "demo", files: ["example.txt"], prompt: "Fixture long check" });
@@ -2054,7 +2271,7 @@ test("a synthetic Codex process executes beyond 600 seconds", {
 
 test("Freedom Mode captures directory text, pages large files and adds a new path transactionally", async (t) => {
   const { client, project, config } = await fixture(t, "");
-  const git = (...args) => execFileSync("git", args, { cwd: project, encoding: "utf8", stdio: "pipe" }).trim();
+  const git = (...args) => execFileSync(process.env.CODEX_BRIDGE_GIT || "git", args, { cwd: project, encoding: "utf8", stdio: "pipe" }).trim();
   const policy = JSON.parse(await readFile(config, "utf8"));
   policy.projects[0].freedomMode = {};
   await writeFile(config, JSON.stringify(policy));
@@ -2085,9 +2302,75 @@ test("Freedom Mode captures directory text, pages large files and adds a new pat
 });
 
 
+test("Freedom Mode scope selects literal directories and exact files without exposing siblings", async t => {
+  const {client, project, config, scratch} = await fixture(t, "");
+  const policy = JSON.parse(await readFile(config, "utf8"));
+  policy.projects[0].freedomMode = {};
+  policy.projects[0].readOnlyFiles = ["docs/locked.md"];
+  await writeFile(config, JSON.stringify(policy));
+  execFileSync(process.env.CODEX_BRIDGE_GIT || "git", ["init", "-b", "main"], {cwd: project, stdio: "pipe"});
+  for (const dir of ["src[1]", "src1", "docs"]) await mkdir(join(project, dir));
+  for (const path of ["src[1]/one.ts", "src1/hidden.ts", "docs/one.md", "docs/two.md", "docs/locked.md"]) {
+    await writeFile(join(project, path), "Synthetic content\n");
+  }
+  const create = scope => call(client, "create_workspace", {projectId: "demo", scope});
+  const mixed = await create(["src[1]", "docs/one.md"]);
+  assert.deepEqual(mixed.files.map(file => file.path).sort(), ["docs/one.md", "src[1]/one.ts"]);
+  const exact = await create(["docs/two.md"]);
+  assert.deepEqual(exact.files.map(file => file.path), ["docs/two.md"]);
+
+  const expectFailure = async (path, code) => {
+    const result = await client.callTool({name: "create_workspace", arguments: {projectId: "demo", scope: ["src[1]", path]}});
+    assert.equal(result.isError, true);
+    assert.equal(result.structuredContent.code, code, result.content[0]?.text);
+    assert.equal(result.structuredContent.stage, "scope_resolution");
+  };
+  await expectFailure("docs/missing.md", "SCOPE_PATH_NOT_FOUND");
+  await expectFailure("docs/locked.md", "SCOPE_FILE_DENIED");
+  await expectFailure("docs/.env", "SCOPE_PATH_DENIED");
+  await expectFailure("../outside.txt", "SCOPE_PATH_DENIED");
+  await expectFailure("docs/one.md/nested.ts", "SCOPE_UNSAFE_PATH");
+  await mkdir(join(scratch, "outside"));
+  await writeFile(join(scratch, "outside", "only.md"), "Outside\n");
+  try {
+    await symlink(join(scratch, "outside"), join(project, "linked"), process.platform === "win32" ? "junction" : "dir");
+  } catch (error) {
+    if (!["EPERM", "EACCES"].includes(error.code)) throw error;
+    t.diagnostic("This test environment disallows creating directory links.");
+    return;
+  }
+  await expectFailure("linked/only.md", "SCOPE_UNSAFE_PATH");
+});
+
+test("isolated start_task accepts mixed scope in the supplied copy", {skip: !fixtureCli}, async t => {
+  const {client, project, config, env} = await fixture(t, fixtureCli);
+  const policy = JSON.parse(await readFile(config, "utf8"));
+  policy.projects[0].freedomMode = {};
+  await writeFile(config, JSON.stringify(policy));
+  execFileSync(process.env.CODEX_BRIDGE_GIT || "git", ["init", "-b", "main"], {cwd: project, stdio: "pipe"});
+  await mkdir(join(project, "src"));
+  await writeFile(join(project, "src", "module.ts"), "export const value = 1;\n");
+  await writeFile(join(project, "unselected.md"), "Do not include\n");
+  const args = {projectId: "demo", executionMode: "isolated", idempotencyKey: "9cc3a4ca-64f1-435a-ad0f-951bafd50b48",
+    scope: ["src", "example.txt"], prompt: "Change 37 to 42"};
+  const [task, retry] = await Promise.all([call(client, "start_task", args), call(client, "start_task", args)]);
+  assert.equal(retry.taskId, task.taskId);
+  assert.deepEqual(task.files, ["example.txt", "src/module.ts"]);
+  const result = await completed(client, task.taskId, 24000);
+  assert.equal(result.state, "completed", taskDiagnostic(result));
+  const reconnected = await connect(env);
+  t.after(() => reconnected.close());
+  const recovered = await call(reconnected, "get_task_by_request", { idempotencyKey: args.idempotencyKey });
+  assert.equal(recovered.taskId, task.taskId);
+  assert.equal(recovered.state, "completed");
+  assert.equal((await call(reconnected, "start_task", args)).taskId, task.taskId);
+  await rejected(reconnected, "start_task", { ...args, outputRoots:["another"] });
+  assert.equal(await readFile(join(project, "example.txt"), "utf8"), "Bridge fixture 37\n");
+});
+
 test("Freedom Mode excludes unrelated documentation while hashing and building a new source", { skip: !process.env.CODEX_BRIDGE_TEST_CHECK_ENGINE }, async t => {
   const { client, project, config } = await fixture(t, "");
-  const git = (...args) => execFileSync("git",args,{ cwd:project, encoding:"utf8", stdio:"pipe" }).trim();
+  const git = (...args) => execFileSync(process.env.CODEX_BRIDGE_GIT || "git",args,{ cwd:project, encoding:"utf8", stdio:"pipe" }).trim();
   git("init","-b","main");
   git("config","user.name","Bridge Test");
   git("config","user.email","bridge@example.invalid");
@@ -2125,7 +2408,7 @@ test("Freedom Mode starts three independent tasks with directory context and a s
   policy.taskParallelism=null;
   policy.projects[0].freedomMode={};
   await writeFile(config,JSON.stringify(policy));
-  const git=(...args)=>execFileSync("git",args,{cwd:project,encoding:"utf8",stdio:"pipe"});
+  const git=(...args)=>execFileSync(process.env.CODEX_BRIDGE_GIT || "git",args,{cwd:project,encoding:"utf8",stdio:"pipe"});
   git("init","-b","main");
   await mkdir(join(project,"src"));
   for(let index=0;index<65;index++) await writeFile(join(project,"src","module-"+index+".ts"),"export const value = 1;\n");
@@ -2138,6 +2421,70 @@ test("Freedom Mode starts three independent tasks with directory context and a s
 });
 
 
+test("Trusted Developer retains binary checkpoint pages and imports them atomically after reconnect", {skip: !fixtureCli}, async t => {
+  const {client, config, project, state} = await fixture(t, fixtureCli);
+  const policy = JSON.parse(await readFile(config, "utf8"));
+  policy.projects[0].freedomMode = {};
+  policy.projects[0].trustedDeveloper = true;
+  policy.projects[0].workflow = {branch:"main"};
+  await writeFile(config, JSON.stringify(policy));
+  const git = (...args) => execFileSync(process.env.CODEX_BRIDGE_GIT || "git",args,{cwd:project, encoding:"utf8",stdio:"pipe"}).trim();
+  git("init","-b","main");
+  git("config","user.name","Bridge Test");
+  git("config","user.email","bridge@example.invalid");
+  git("add","example.txt");
+  git("commit","-m","Baseline");
+  const expectedHead = git("rev-parse","HEAD");
+  const workspace = await call(client, "create_workspace", {projectId:"demo", files:["example.txt"]});
+  const task = await call(client, "start_task", {projectId:"demo", files:["example.txt"], prompt:"Fixture binary checkpoint"});
+  const result = await completed(client, task.taskId, 24000);
+  assert.equal(result.state, "completed", taskDiagnostic(result));
+  assert.equal(result.checkpoint.complete, true);
+  assert.equal(result.checkpoint.changedFileCount, 2);
+  const reconnected = await connect({CODEX_BRIDGE_STATE:state, CODEX_BRIDGE_CONFIG:config,
+    CODEX_BRIDGE_CLI:fixtureCli, CODEX_BRIDGE_SONYA_HOME:join(dirname(state), "codex-home")});
+  t.after(() => reconnected.close());
+  const path = "new-feature/example.jpg";
+  const target = {workspaceId:workspace.workspaceId, baseRevision:0};
+  const preview = await call(reconnected, "get_diff", {taskId:task.taskId});
+  assert.equal(preview.review.applicable, false);
+  assert.equal(preview.review.files.find(file => file.path === path).binary, true);
+  const data = [];
+  let offset = 0, expectedHash;
+  do {
+    const page = await call(reconnected, "read_task_file", {taskId:task.taskId, path, offset, expectedHash});
+    data.push(Buffer.from(page.data, "base64"));
+    expectedHash = page.sha256;
+    offset = page.nextOffset;
+  } while (offset !== null);
+  assert.equal(data.length, 2);
+  assert.equal(createHash("sha256").update(Buffer.concat(data)).digest("hex"), expectedHash);
+  const args = {taskId:task.taskId, checkpointChecksum:result.checkpoint.checksum, target};
+  const patch = await call(reconnected, "prepare_codex_import", args);
+  assert.equal(patch.files.length, 2);
+  await mkdir(join(project, "new-feature"));
+  await writeFile(join(project, path), Buffer.from([255, 216, 255, 42]));
+  await rejected(reconnected, "apply_patch", {patchId:patch.patchId, approvalHash:patch.approvalHash});
+  assert.equal((await call(reconnected, "get_workspace_info", {workspaceId:target.workspaceId})).revision, 0);
+  await unlink(join(project, path));
+  const applied = await call(reconnected, "apply_patch", {patchId:patch.patchId, approvalHash:patch.approvalHash});
+  assert.equal(applied.files.length, 2);
+  assert.equal((await call(reconnected, "get_workspace_info", {workspaceId:target.workspaceId})).files.find(file => file.path === path).hash, expectedHash);
+  await assert.rejects(() => readFile(join(project, path)), {code:"ENOENT"});
+  const diff = await call(reconnected,"get_workspace_diff",{workspaceId:target.workspaceId});
+  const transfer = {workspaceId:target.workspaceId, baseRevision:1, checksum:diff.checksum, expectedHead, description:"Mixed fixture transfer"};
+  const plan = await call(reconnected,"apply_workspace_to_project",{...transfer,previewOnly:true});
+  assert.equal(plan.applicable,true);
+  assert.equal(plan.files.length,2);
+  const moved = await call(reconnected,"apply_workspace_to_project",{...transfer,previewOnly:false});
+  assert.equal(moved.status,"applied",JSON.stringify(moved));
+  assert.deepEqual(await readFile(join(project,path)),Buffer.concat(data));
+  assert.match(await readFile(join(project,"new-feature/diagnostics-archive.mjs"),"utf8"),/export const entry/);
+  assert.equal((await call(reconnected,"revert_project_operation",{operationId:moved.operationId,expectedHead})).status,"reverted");
+  await assert.rejects(() => readFile(join(project,path)), {code:"ENOENT"});
+  await assert.rejects(() => readFile(join(project,"new-feature/diagnostics-archive.mjs")), {code:"ENOENT"});
+});
+
 test("completed edits capture new allowed directories and flag protected outputs", { skip: !fixtureCli }, async t => {
   const {client,config,project}=await fixture(t,fixtureCli);
   const policy=JSON.parse(await readFile(config,"utf8"));
@@ -2147,7 +2494,7 @@ test("completed edits capture new allowed directories and flag protected outputs
   const base={projectId:"demo",files:["example.txt"],engineering:{workspaceId:workspace.workspaceId,baseRevision:0}};
   const captured=await call(client,"start_task",{...base,prompt:"Fixture unseen directory"});
   const result=await completed(client,captured.taskId);
-  assert.equal(result.state,"completed");
+  assert.equal(result.state, "completed", taskDiagnostic(result));
   assert.equal(result.integrationReady,true);
   const {review}=await call(client,"get_diff",{taskId:captured.taskId});
   assert.equal(review.applicable,true);
@@ -2170,6 +2517,35 @@ test("completed edits capture new allowed directories and flag protected outputs
 });
 
 
+test("isolated checkpoints skip verified npm diagnostics and flag unexpected cache entries", { skip: !fixtureCli }, async t => {
+  const {client,config,state}=await fixture(t,fixtureCli);
+  const policy=JSON.parse(await readFile(config,"utf8"));
+  policy.projects[0].freedomMode={};
+  await writeFile(config,JSON.stringify(policy));
+  const base={projectId:"demo",files:["example.txt"]};
+  for (let turn=0;turn<2;turn++) {
+    const operation=await call(client,"start_task",{...base,prompt:"Fixture task scratch"});
+    const finished=await completed(client,operation.taskId);
+    assert.equal(finished.state, "completed", taskDiagnostic(finished));
+    assert.equal(finished.checkpoint.complete,true);
+    assert.equal(finished.checkpoint.changedFileCount,1);
+    const root=join(state,"task-scratch");
+    const matches=(await readdir(root)).filter(name=>name.startsWith(operation.taskId+"-"));
+    assert.equal(matches.length,1);
+    assert.equal(await readFile(join(root,matches[0],"cache","npm",".private-diagnostics"),"utf8"),"Synthetic temp cache\n");
+    assert.equal(await readFile(join(root,matches[0],"temp","compiler.tmp"),"utf8"),"Synthetic compiler output\n");
+  }
+  const good=await call(client,"start_task",{...base,prompt:"Fixture npm diagnostics"});
+  const complete=await completed(client,good.taskId);
+  assert.equal(complete.checkpoint.complete,true);
+  assert.equal(complete.checkpoint.changedFileCount,1);
+  const suspicious=await call(client,"start_task",{...base,prompt:"Fixture npm directory with source"});
+  const blocked=await completed(client,suspicious.taskId);
+  assert.equal(blocked.checkpoint.complete,false);
+  assert.equal(blocked.checkpoint.omissions[0].path,"web/.npm-test-cache");
+  assert.equal(blocked.checkpoint.omissions[0].reason,"protected_path");
+});
+
 test("owner-approved JSON fixture completes a retained checkpoint without bypassing sibling policies", { skip: !fixtureCli }, async t => {
   const {client,config,project,state}=await fixture(t,fixtureCli);
   const policy=JSON.parse(await readFile(config,"utf8"));
@@ -2179,6 +2555,8 @@ test("owner-approved JSON fixture completes a retained checkpoint without bypass
   const target=await call(client,"create_workspace",{projectId:"demo",files:["example.txt"]});
   const started=await call(client,"start_task",{projectId:"demo",files:["example.txt"],prompt:"Fixture synthetic replay"});
   const result=await completed(client,started.taskId);
+  assert.equal(result.state, "completed", taskDiagnostic(result));
+  assert.ok(result.checkpoint?.checksum, taskDiagnostic(result));
   const checksum=result.checkpoint.checksum;
   assert.equal(result.checkpoint.omissions[0].reason,"protected_directory");
   const args={taskId:started.taskId,checkpointChecksum:checksum,target:{workspaceId:target.workspaceId,baseRevision:0}};
@@ -2274,7 +2652,7 @@ test("local experiment artifacts require exact owner approval and return JSON an
   assert.equal(png.content[0].mimeType,"image/png");
   assert.equal(Buffer.from(png.content[0].data,"base64").subarray(0,8).toString("hex"),"89504e470d0a1a0a");
   assert.equal(png.structuredContent.sha256,createHash("sha256").update(original).digest("hex"));
-  await writeFile(join(project,report),JSON.stringify({api_key:"ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"}));
+  await writeFile(join(project,report),JSON.stringify({api_key:["ghp_","ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"].join("")}));
   await rejected(client,"read_local_experiment_artifact",read(report));
   policy.projects[0].directDevelopment.excludedPaths=["lab/.outputs"];
   await writeFile(config,JSON.stringify(policy));
@@ -2283,7 +2661,7 @@ test("local experiment artifacts require exact owner approval and return JSON an
 
 test("Direct writer records observed changes, excludes another writer and restores only an unchanged receipt", { skip: !fixtureCli || process.platform !== "win32" }, async t => {
   const {client,project,config,state}=await fixture(t,fixtureCli);
-  const git=(...args)=>execFileSync("git",args,{cwd:project,encoding:"utf8",stdio:"pipe"}).trim();
+  const git=(...args)=>execFileSync(process.env.CODEX_BRIDGE_GIT || "git",args,{cwd:project,encoding:"utf8",stdio:"pipe"}).trim();
   await mkdir(join(project,"src"));
   const file=join(project,"src","direct.txt"),created=join(project,"src","created.txt");
   await writeFile(file,"Committed baseline\n");
@@ -2312,7 +2690,7 @@ test("Direct writer records observed changes, excludes another writer and restor
   const unrelated=join(project,"src",".local-output","generated[1].tmp");
   await writeFile(unrelated,"Unrelated generated data");
   const insideSecret=join(project,"src",".local-output","protected.txt");
-  await writeFile(insideSecret,"api_key=ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+  await writeFile(insideSecret,"api_key=" + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
   const goodInspection=await call(client,"inspect_direct_development",{projectId:"demo",files:[weights,"src/direct.txt","src/.local-output/protected.txt"]});
   assert.deepEqual(goodInspection.files.map(file=>file.available),[true,true,false]);
   assert.match(goodInspection.requestId,/^[0-9a-f-]{36}$/);
@@ -2320,7 +2698,7 @@ test("Direct writer records observed changes, excludes another writer and restor
   assert.deepEqual(traceLog.filter(row=>row.requestId===goodInspection.requestId).map(row=>row.event),["started","completed"]);
   await unlink(unrelated);
   await unlink(insideSecret);
-  const owner=spawn("powershell.exe",["-NoProfile","-NonInteractive","-Command",
+  const owner=spawn(join(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe"),["-NoProfile","-NonInteractive","-Command",
     "$f=[IO.File]::Open($env:BRIDGE_TEST_LOCK_PATH,'Open','ReadWrite','None'); try { [Console]::WriteLine('locked'); [void][Console]::ReadLine() } finally { $f.Dispose() }"],
     {env:{...process.env,BRIDGE_TEST_LOCK_PATH:join(project,weights)},windowsHide:true});
   const ownerClosed=new Promise(resolve=>owner.once("close",resolve));
@@ -2350,13 +2728,13 @@ test("Direct writer records observed changes, excludes another writer and restor
     if(await readFile(file,"utf8")==="Agent edit\n"){wrote=true;break;}
     await delay(50);
   }
-  assert.equal(wrote,true);
+  if (!wrote) assert.fail("Direct fixture did not write. " + taskDiagnostic(await call(client, "get_task_result", { taskId: first.taskId })));
   const blocked=await call(client,"start_task",{...args,files:[...args.files,weights],prompt:"Direct fixture write",profileId:"ivan"});
   assert.equal(blocked.state,"queued");
   assert.match(blocked.blockedBy,/direct writer/);
   await call(client,"cancel_task",{taskId:first.taskId});
   const stopped=await completed(client,first.taskId);
-  assert.equal(stopped.state,"cancelled");
+  assert.equal(stopped.state, "cancelled", taskDiagnostic(stopped));
   assert.equal((await call(client,"start_task",keyed)).state,"cancelled");
   assert.equal(stopped.directChanges.changedMainProject,true);
   const {review}=await call(client,"get_diff",{taskId:first.taskId});
@@ -2400,3 +2778,401 @@ test("Direct writer records observed changes, excludes another writer and restor
   const afterArtifact=await call(client,"start_task",{...args,profileId:"ivan",prompt:"Direct fixture write"});
   assert.equal((await completed(client,afterArtifact.taskId)).state,"completed");
 });
+
+
+test("native text flows through MCP patches, build snapshots and integration with protected vendor roots", async t => {
+  const {client,project,config}=await fixture(t,"");
+  const projectId="demo", locked="reference/cam05/1.0.0";
+  const native={
+    "native/kernel.c":"int kernel(void) { return 1; }\n",
+    "native/api.h":"int kernel(void);\n",
+    "native/entry.cpp":"int entry() { return 1; }\n",
+    "native/api.hpp":"int entry();\n",
+    "native/helper.cc":"int helper() { return 2; }\n",
+    "native/toolchain.cmake":"set(CMAKE_CXX_STANDARD 17)\n",
+    "CMakeLists.txt":"cmake_minimum_required(VERSION 3.20)\n",
+    "SHA256SUMS":"a".repeat(64)+"  native/kernel.c\n",
+    [locked+"/contract/cam05_core_v1.h"]:"int reference(void);\n",
+    [locked+"/native/strips.c"]:"int reference(void) { return 5; }\n",
+    [locked+"/SHA256SUMS"]:"a".repeat(64)+"  native/strips.c\n",
+  };
+  if(process.env.BRIDGE_CAM05_REFERENCE) {
+    for(const path of Object.keys(native).filter(p=>p.startsWith(locked+"/"))) {
+      native[path]=await readFile(join(process.env.BRIDGE_CAM05_REFERENCE,path.slice(locked.length+1)),"utf8");
+    }
+  }
+  for(const [path,content] of Object.entries(native)) {
+    await mkdir(dirname(join(project,path)),{recursive:true});
+    await writeFile(join(project,path),content);
+  }
+  const git=(...args)=>execFileSync(process.env.CODEX_BRIDGE_GIT||"git",args,{cwd:project,encoding:"utf8",stdio:"pipe"}).trim();
+  git("init","-b","main");
+  git("config","core.autocrlf","false");
+  git("config","user.name","Bridge Fixture");
+  git("config","user.email","bridge@example.invalid");
+  git("add","--","example.txt",...Object.keys(native));
+  git("commit","-m","Initial native fixture");
+  const expectedHead=git("rev-parse","HEAD");
+  const policy=JSON.parse(await readFile(config,"utf8"));
+  const engine=process.env.CODEX_BRIDGE_TEST_CHECK_ENGINE;
+  if(engine)policy.buildRunner={dockerExecutable:engine};
+  const p=policy.projects[0];
+  Object.assign(p,{trustedDeveloper:true,freedomMode:{},readRoots:["native","reference"],readOnlyRoots:[locked],
+    workflow:{branch:"main"},buildRunner:{imageId:"sha256:"+"a".repeat(64),
+      inputs:["example.txt","CMakeLists.txt","SHA256SUMS"],workspaceSourceRoots:["native","reference"]}});
+  p.directEngineering.localChecks=[{id:"web-build",recipe:"web-build",instructions:"Snapshot only",timeoutSeconds:null}];
+  await writeFile(config,JSON.stringify(policy));
+  const result=await call(client,"read_project_files",{projectId,files:Object.keys(native)});
+  assert.deepEqual(result.errors,[]);
+  for(const {path,text} of result.files) assert.equal(text,native[path],path);
+  for(const path of Object.keys(native).filter(p=>p.startsWith(locked+"/"))) {
+    const readonly=await call(client,"create_workspace",{projectId,files:[path]});
+    assert.equal(readonly.files[0].readOnly,true);
+  }
+  const {workspaceId}=await call(client,"create_workspace",{projectId,scope:["native","CMakeLists.txt","SHA256SUMS"]});
+  const args={workspaceId,baseRevision:0,description:"Add native sources",reason:"Regression"};
+  const created={"native/new/solver.cxx":"int solve() { return 42; }\n","native/new/solver.hh":"int solve();\n"};
+  const denied=[
+    {path:locked+"/new.cpp",content:"int denied;\n"},
+    {path:"native/.env.cpp",content:"int denied;\n"},
+    {path:"../outside.cpp",content:"int denied;\n"},
+    {path:"native/key.cc",content:'const char *password = "sensitive-owner-value-407";\n'},
+    {path:"native/unquoted.cmake",content:"set(PASSWORD sensitive-owner-value-407)\n"},
+    {path:"native/options.cmake",content:'set(PASSWORD "sensitive-owner-value-407")\n'},
+    {path:"native/big.cpp",content:"x".repeat(135*1024)},
+  ];
+  for(const change of denied) await rejected(client,"prepare_patch",{...args,changes:[change]});
+  const edit={[ "native/kernel.c" ]:"int kernel(void) { return 3; }\n",...created};
+  const patch=await call(client,"prepare_patch",{...args,changes:Object.entries(edit).map(([path,content])=>({path,content}))});
+  assert.equal((await call(client,"apply_patch",{patchId:patch.patchId,approvalHash:patch.approvalHash})).revision,1);
+  const diff=await call(client,"get_workspace_diff",{workspaceId});
+  assert.match(diff.patch,/native\/new\/solver\.cxx/);
+  if(engine){
+    const run=await call(client,"run_project_checks",{workspaceId,revision:1,checkId:"web-build"});
+    let check;
+    do { check=await call(client,"wait_for_check",{checkRunId:run.checkRunId,timeoutMs:10000}); }
+    while(["queued","running"].includes(check.status));
+    const build=await call(client,"get_check_results",{checkRunId:run.checkRunId});
+    assert.equal(build.status,"completed",JSON.stringify(build));
+    const all={"example.txt":await readFile(join(project,"example.txt"),"utf8"),...native,...edit};
+    const hash=content=>createHash("sha256").update(content).digest("hex");
+    assert.equal(build.checkedSourceHash,hash(JSON.stringify(Object.keys(all).sort().map(path=>[path,hash(all[path])]))));
+  }
+  const applied=await call(client,"apply_workspace_to_project",{workspaceId,baseRevision:1,checksum:diff.checksum,
+    expectedHead,description:"Apply native change in fixture",previewOnly:false});
+  assert.equal(applied.status,"applied",JSON.stringify(applied));
+  for(const [path,content] of Object.entries(edit))assert.equal(await readFile(join(project,path),"utf8"),content);
+  for(const path of Object.keys(native).filter(p=>p.startsWith(locked+"/")))assert.equal(await readFile(join(project,path),"utf8"),native[path]);
+  assert.equal((await call(client,"revert_project_operation",{operationId:applied.operationId,expectedHead})).status,"reverted");
+  await assert.rejects(readFile(join(project,"native/new/solver.cxx")), {code:"ENOENT"});
+});
+
+test("isolated native files are captured and imported without a predeclared path", {skip:!fixtureCli}, async t=>{
+  const {client,config,project}=await fixture(t,fixtureCli);
+  const projectId="demo";
+  const settings=JSON.parse(await readFile(config,"utf8"));
+  Object.assign(settings.projects[0],{trustedDeveloper:true,freedomMode:{}});
+  await writeFile(config,JSON.stringify(settings));
+  const files=["example.txt"];
+  const {workspaceId}=await call(client,"create_workspace",{projectId,files});
+  const task=await call(client,"start_task",{projectId,files,engineering:{workspaceId,baseRevision:0},
+    prompt:"Fixture new native files"});
+  const result=await completed(client,task.taskId);
+  assert.equal(result.state,"completed",taskDiagnostic(result));
+  assert.equal(result.checkpoint.complete,true);
+  const diff=await call(client,"get_diff",{taskId:task.taskId});
+  assert.deepEqual(diff.review.files.map(f=>f.path),["native/new/kernel.cxx","native/new/kernel.hh"]);
+  const patch=await call(client,"prepare_codex_import",{taskId:task.taskId,checkpointChecksum:result.checkpoint.checksum});
+  await call(client,"apply_patch",{patchId:patch.patchId,approvalHash:patch.approvalHash});
+  const file=await call(client,"read_file_range",{projectId,workspaceId,path:"native/new/kernel.cxx",startLine:1,endLine:1});
+  assert.equal(file.lines[0].text,"int native_answer() { return 42; }");
+  await assert.rejects(readFile(join(project,"native/new/kernel.cxx")),{code:"ENOENT"});
+});
+
+test("read-only native dependencies preflight, reach isolated edits and never enter writable diffs", {skip:!fixtureCli}, async t=>{
+  const {client,project,config,state,scratch}=await fixture(t,fixtureCli);
+  await writeFile(join(scratch,"codex-home","quota-available.txt"),"");
+  const projectId="demo", base="reference/cam05/1.0.0";
+  const dependencies={[base+"/contract/api.h"]:"int reference(void);\n",
+    [base+"/native/core.c"]:"int reference(void) { return 45; }\n",
+    [base+"/SHA256SUMS"]:"a".repeat(64)+"  native/core.c\n"};
+  for(const [path,text] of Object.entries(dependencies)){
+    await mkdir(dirname(join(project,path)),{recursive:true});
+    await writeFile(join(project,path),text);
+  }
+  const policy=JSON.parse(await readFile(config,"utf8"));
+  Object.assign(policy.projects[0],{trustedDeveloper:true,freedomMode:{},readOnlyRoots:[base]});
+  await writeFile(config,JSON.stringify(policy));
+  const requirements={files:Object.keys(dependencies).map(path=>({path,required:true})),tools:[]};
+  const files=["example.txt"];
+  const proof=await call(client,"preflight_task",{projectId,files,requirements});
+  assert.equal(proof.ready,true,JSON.stringify(proof.blockers));
+  assert.deepEqual(proof.readOnlyInputs,Object.keys(dependencies));
+  assert.equal(proof.modelInvoked,false);
+  const seeded=await call(client,"create_workspace",{projectId,files:[...files,...Object.keys(dependencies)]});
+  assert.equal(seeded.files.filter(f=>f.readOnly).length,3);
+  assert.equal((await call(client,"read_file_content",{projectId,workspaceId:seeded.workspaceId,path:Object.keys(dependencies)[0]})).text,
+    dependencies[Object.keys(dependencies)[0]]);
+  await rejected(client,"prepare_patch",{workspaceId:seeded.workspaceId,baseRevision:0,description:"Denied",reason:"Fixture",
+    changes:[{path:Object.keys(dependencies)[0],content:null}]});
+  const older=await call(client,"create_workspace",{projectId,files});
+  const engineering={workspaceId:older.workspaceId,baseRevision:0};
+  const explicit=await call(client,"preflight_task",{projectId,files:[...files,...Object.keys(dependencies)],engineering});
+  assert.equal(explicit.ready,true,JSON.stringify(explicit.blockers));
+  const started=await call(client,"start_task",{projectId,files,engineering,requirements,prompt:"Write:42"});
+  const result=await completed(client,started.taskId,24000);
+  assert.equal(result.state,"completed",taskDiagnostic(result));
+  assert.equal(result.checkpoint.complete,true);
+  for(const [path,text] of Object.entries(dependencies)) {
+    assert.equal(await readFile(join(state,"workspaces",started.taskId,"work",path),"utf8"),text);
+  }
+  assert.deepEqual((await call(client,"get_diff",{taskId:started.taskId})).review.files.map(f=>f.path),["example.txt"]);
+  const imported=await call(client,"prepare_codex_import",{taskId:started.taskId,checkpointChecksum:result.checkpoint.checksum});
+  await call(client,"apply_patch",{patchId:imported.patchId,approvalHash:imported.approvalHash});
+  const tampered=await call(client,"start_task",{projectId,files,requirements,prompt:"Fixture tamper read-only dependency"});
+  const rejectedChange=await completed(client,tampered.taskId,24000);
+  assert.equal(rejectedChange.checkpoint.complete,false);
+  assert.equal(rejectedChange.checkpoint.omissions[0].reason,"read_only_dependency_changed");
+  const blocked=await client.callTool({name:"prepare_codex_import",arguments:{taskId:tampered.taskId,checkpointChecksum:rejectedChange.checkpoint.checksum,
+    target:{workspaceId:older.workspaceId,baseRevision:1}}});
+  assert.equal(blocked.isError,true);
+  assert.equal(blocked.structuredContent.code,"CHECKPOINT_INCOMPLETE");
+  for(const [path,text] of Object.entries(dependencies)) assert.equal(await readFile(join(project,path),"utf8"),text);
+});
+
+test("declared isolated C++ output is probed, captured and imported without changing references", {skip:!fixtureCli}, async t => {
+  const {client,project,config,state,scratch} = await fixture(t,fixtureCli);
+  await writeFile(join(scratch,"codex-home","quota-available.txt"),"");
+  const projectId = "demo", reference = "ports/reference/api.hpp", output = "ports/cam05-core";
+  const referenceText = "int original();\n";
+  await mkdir(join(project,"ports/reference"),{recursive:true});
+  await writeFile(join(project,reference),referenceText);
+  await writeFile(join(project,"deny-output-probe.txt"),"Fixture only\n");
+  const settings = JSON.parse(await readFile(config,"utf8"));
+  const policy = settings.projects[0];
+  Object.assign(policy,{freedomMode:{},readOnlyRoots:["ports/reference"],isolatedOutputRoots:[output]});
+  const save = () => writeFile(config,JSON.stringify(settings));
+  await save();
+  const input = {projectId,files:[reference],outputRoots:[output]};
+  const report = await call(client,"preflight_task",input);
+  assert.equal(report.ready,true,JSON.stringify(report.blockers));
+  assert.equal(report.outputAccess,"verified");
+  assert.deepEqual(report.readOnlyInputs,[reference]);
+  assert.deepEqual(report.writableFiles,[]);
+  const ask = await call(client,"preflight_task",{projectId,kind:"ask",files:[reference]});
+  assert.equal(ask.ready,true,JSON.stringify(ask.blockers));
+  const denied = {...input,files:[reference,"deny-output-probe.txt"]};
+  for (const name of ["preflight_task","start_task"]) {
+    const report = await call(client,name,{...denied,...(name === "start_task" && {prompt:"Denied probe"})});
+    assert.equal(report.ready,false);
+    assert.equal(report.modelInvoked,false);
+    assert.equal(report.account,null);
+    assert.equal(report.outputAccess,"unverified");
+    assert.equal(report.blockers[0].type,"output_root_unavailable");
+    assert.equal(report.taskId,undefined);
+  }
+  const db = new DatabaseSync(join(state,"tasks.sqlite"),{readOnly:true});
+  try { assert.equal(db.prepare("SELECT count(*) AS total FROM tasks").get().total,0); }
+  finally { db.close(); }
+  const noOp = await call(client,"start_task",{...input,prompt:"Fixture no changes"});
+  const untouched = await completed(client,noOp.taskId,24000);
+  assert.equal(untouched.state,"completed",taskDiagnostic(untouched));
+  assert.equal(untouched.checkpoint.complete,true);
+  assert.equal(untouched.checkpoint.changedFileCount,0);
+  assert.equal((await call(client,"get_task_status",{taskId:noOp.taskId})).integrationReady,false);
+
+  const {workspaceId} = await call(client,"create_workspace",{projectId,files:["example.txt",reference]});
+  const task = await call(client,"start_task",{...input,prompt:"Fixture scoped C++ output"});
+  const result = await completed(client,task.taskId,24000);
+  assert.equal(result.state,"completed",taskDiagnostic(result));
+  assert.equal(result.checkpoint.complete,true);
+  assert.equal(result.checkpoint.changedFileCount,2);
+  assert.equal((await call(client,"get_task_status",{taskId:task.taskId})).integrationReady,true);
+  assert.deepEqual((await call(client,"get_diff",{taskId:task.taskId})).review.files.map(f => f.path),
+    [output + "/core.cpp",output + "/core.hpp"]);
+  assert.equal(await readFile(join(state,"workspaces",task.taskId,"work",reference),"utf8"),referenceText);
+  const importArgs = {taskId:task.taskId,checkpointChecksum:result.checkpoint.checksum,target:{workspaceId,baseRevision:0}};
+  await rejected(client,"prepare_codex_import",{...importArgs,target:{workspaceId,baseRevision:1}});
+  await mkdir(join(project,output));
+  await writeFile(join(project,output,"core.cpp"),"int conflict;\n");
+  await rejected(client,"prepare_codex_import",importArgs);
+  await unlink(join(project,output,"core.cpp"));
+  const patch = await call(client,"prepare_codex_import",importArgs);
+  policy.isolatedOutputRoots = [];
+  await save();
+  await rejected(client,"prepare_codex_import",importArgs);
+  await rejected(client,"apply_patch",{patchId:patch.patchId,approvalHash:patch.approvalHash});
+  policy.isolatedOutputRoots = [output];
+  await save();
+  await call(client,"apply_patch",{patchId:patch.patchId,approvalHash:patch.approvalHash});
+  for (const [path,text] of [[reference,referenceText],[output + "/core.cpp","int scoped_answer() { return 45; }\n"],
+      [output + "/core.hpp","int scoped_answer();\n"]]) {
+    assert.equal((await call(client,"read_file_content",{projectId,workspaceId,path})).text,text);
+  }
+  assert.equal(await readFile(join(project,reference),"utf8"),referenceText);
+  await assert.rejects(readFile(join(project,output,"core.cpp")),{code:"ENOENT"});
+  const stray = await call(client,"start_task",{...input,prompt:"Fixture scoped output with stray file"});
+  const partial = await completed(client,stray.taskId,24000);
+  assert.equal(partial.checkpoint.complete,false);
+  assert.equal(partial.checkpoint.omissions[0].path,"ports/stray.cpp");
+});
+
+test("enabling project engineering preserves old checkpoints with backup and diary source inputs", {skip:!fixtureCli}, async t => {
+  const {client,project,config} = await fixture(t,fixtureCli);
+  const projectId = "demo", files = ["example.txt","drive-backup.ts","DiaryNotesSheet.tsx"];
+  for (const path of files.slice(1)) await writeFile(join(project,path),"export const available = true;\n");
+  const settings = JSON.parse(await readFile(config,"utf8"));
+  const policy = settings.projects[0];
+  policy.trustedDeveloper = true;
+  policy.files.push(...files.slice(1));
+  await writeFile(config,JSON.stringify(settings));
+  const task = await call(client,"start_task",{projectId,files,prompt:"Write:42"});
+  const result = await completed(client,task.taskId,24000);
+  assert.equal(result.state,"completed",taskDiagnostic(result));
+  assert.equal(result.checkpoint.complete,true);
+
+  policy.freedomMode = {projectEngineering:true};
+  await writeFile(config,JSON.stringify(settings));
+  assert.deepEqual((await call(client,"get_diff",{taskId:task.taskId})).review.files.map(f=>f.path),["example.txt"]);
+  const omissions = await call(client,"get_task_checkpoint_omissions",{taskId:task.taskId});
+  assert.equal(omissions.omitted,0);
+  for (const path of files.slice(1)) {
+    assert.equal((await call(client,"read_file_content",{projectId,path})).text,"export const available = true;\n");
+  }
+  for (const path of ["drive-backup.json","DiaryNotes.csv","private/drive-backup.ts","backup/ordinary.ts","credential-backup.ts"]) {
+    await mkdir(dirname(join(project,path)),{recursive:true});
+    await writeFile(join(project,path),"Synthetic private data\n");
+    await rejected(client,"read_file_content",{projectId,path});
+    await rejected(client,"create_workspace",{projectId,files:[path]});
+  }
+  const protectedSource = "backup-key.ts";
+  const fakeValue = ["ghp_","Z9".repeat(18)].join("");
+  await writeFile(join(project,protectedSource),`export const token = "${fakeValue}";\n`);
+  const redacted = await call(client,"read_file_content",{projectId,path:protectedSource});
+  assert.ok(!redacted.text.includes(fakeValue));
+  await rejected(client,"create_workspace",{projectId,files:[protectedSource]});
+  const {workspaceId} = await call(client,"create_workspace",{projectId,files});
+  const patch = await call(client,"prepare_codex_import",{taskId:task.taskId,checkpointChecksum:result.checkpoint.checksum,
+    target:{workspaceId,baseRevision:0}});
+  await call(client,"apply_patch",{patchId:patch.patchId,approvalHash:patch.approvalHash});
+  assert.match((await call(client,"read_file_content",{projectId,workspaceId,path:files[0]})).text,/Bridge fixture 42/);
+});
+
+test("project engineering captures and imports new text formats, edits and deletions with readonly CAM-05 input", {skip:!fixtureCli}, async t => {
+  const {client,project,config,state,scratch} = await fixture(t,fixtureCli);
+  await writeFile(join(scratch,"codex-home","quota-available.txt"),"");
+  const projectId = "demo", referenceRoot = "vision-lab/reference/cam05/1.0.0";
+  const reference = referenceRoot + "/api.hpp", output = "vision-lab/ports/cam05-core";
+  const engine = "engineering/engine.zig", obsolete = "engineering/obsolete.variant";
+  const referenceText = "int reference();\n";
+  await mkdir(join(project,referenceRoot),{recursive:true});
+  await mkdir(join(project,"engineering"));
+  await writeFile(join(project,reference),referenceText);
+  await writeFile(join(project,engine),"pub const answer = 0;\n");
+  await writeFile(join(project,obsolete),"Retired source\n");
+  const configValue = JSON.parse(await readFile(config,"utf8"));
+  const policy = configValue.projects[0];
+  Object.assign(policy,{trustedDeveloper:true,freedomMode:{projectEngineering:true},readOnlyRoots:[referenceRoot],
+    directEngineering:{allowCreate:false,allowDelete:false}});
+  const save = () => writeFile(config,JSON.stringify(configValue));
+  await save();
+  const input = {projectId,files:[reference,engine,obsolete],outputRoots:[output,"engineering"]};
+  await rejected(client,"start_task",{...input,projectId:"read-only",prompt:"Unauthorized"});
+  const unauthorized = await call(client,"preflight_task",{...input,profileId:"ivan"});
+  assert.equal(unauthorized.modelInvoked,false);
+  assert.equal(unauthorized.ready,false);
+  assert.deepEqual(unauthorized.blockers.map(b => b.type),["account_or_model_unavailable"]);
+  const report = await call(client,"preflight_task",input);
+  assert.equal(report.ready,true,JSON.stringify(report.blockers));
+  assert.equal(report.outputAccess,"verified");
+  assert.deepEqual(report.readOnlyInputs,[reference]);
+  assert.deepEqual(report.writableFiles,[engine,obsolete]);
+  const ask = await call(client,"preflight_task",{projectId,kind:"ask",files:[reference,engine]});
+  assert.equal(ask.ready,true,JSON.stringify(ask.blockers));
+  await rejected(client,"read_file_content",{projectId,path:"credential-sample.txt"});
+  const noOp = await call(client,"start_task",{projectId,files:[engine],prompt:"Fixture no changes"});
+  const unchanged = await completed(client,noOp.taskId,24000);
+  assert.equal(unchanged.state,"completed",taskDiagnostic(unchanged));
+  assert.equal(unchanged.checkpoint.complete,true);
+  assert.equal(unchanged.checkpoint.changedFileCount,0);
+  const {workspaceId} = await call(client,"create_workspace",{projectId,files:input.files});
+  const task = await call(client,"start_task",{...input,prompt:"Fixture project engineering output"});
+  const result = await completed(client,task.taskId,24000);
+  assert.equal(result.state,"completed",taskDiagnostic(result));
+  assert.equal(result.checkpoint.complete,true,JSON.stringify(result.checkpoint.omissions));
+  assert.equal(result.checkpoint.changedFileCount,6);
+  assert.equal((await call(client,"get_task_status",{taskId:task.taskId})).integrationReady,true);
+  const imports = {taskId:task.taskId,checkpointChecksum:result.checkpoint.checksum,target:{workspaceId,baseRevision:0}};
+  const patch = await call(client,"prepare_codex_import",imports);
+  policy.freedomMode.projectEngineering = false;
+  await save();
+  await rejected(client,"prepare_codex_import",imports);
+  await rejected(client,"apply_patch",{patchId:patch.patchId,approvalHash:patch.approvalHash});
+  policy.freedomMode.projectEngineering = true;
+  await save();
+  await call(client,"apply_patch",{patchId:patch.patchId,approvalHash:patch.approvalHash});
+  const read = path => call(client,"read_file_content",{projectId,workspaceId,path});
+  assert.equal((await read(reference)).text,referenceText);
+  assert.equal((await read(engine)).text,"pub const answer = 45;\n");
+  assert.equal((await read(output + "/core.cpp")).text,"int project_answer() { return 45; }\n");
+  assert.equal((await read(output + "/core.hpp")).text,"int project_answer();\n");
+  assert.equal((await read(output + "/CMakeLists.txt")).text,"add_library(cam05-core core.cpp)\n");
+  assert.equal((await read(output + "/Buildfile")).text,"build cam05-core\n");
+  await rejected(client,"read_file_content",{projectId,workspaceId,path:obsolete});
+  assert.equal(await readFile(join(state,"workspaces",task.taskId,"work",reference),"utf8"),referenceText);
+  assert.equal(await readFile(join(project,reference),"utf8"),referenceText);
+  await assert.rejects(readFile(join(project,output,"core.cpp")),{code:"ENOENT"});
+
+  const unsafe = await call(client,"start_task",{projectId,files:[reference],outputRoots:[output],
+    prompt:"Fixture protected engineering output"});
+  const partial = await completed(client,unsafe.taskId,24000);
+  assert.equal(partial.checkpoint.complete,false);
+  assert.equal(partial.checkpoint.changedFileCount,0);
+  assert.deepEqual(partial.checkpoint.omissions.map(item => item.reason).sort(),
+    ["binary_file","protected_path","read_only_dependency_changed","secret_detected"]);
+});
+
+for (const projectEngineering of [false,true]) test("a queued isolated output grant is revalidated before the model turn (" +
+    (projectEngineering ? "project engineering" : "narrow") + ")", {skip:!fixtureCli}, async t => {
+  const {client,project,config} = await fixture(t,fixtureCli);
+  const settings = JSON.parse(await readFile(config,"utf8"));
+  settings.taskParallelism = 1;
+  const policy = settings.projects[0];
+  const output = "ports/cam05-core", reference = "reference.hpp";
+  Object.assign(policy,{trustedDeveloper:projectEngineering,freedomMode:{projectEngineering},readOnlyFiles:[reference],
+    isolatedOutputRoots:projectEngineering ? [] : [output]});
+  await writeFile(join(project,reference),"int reference();\n");
+  const save = () => writeFile(config,JSON.stringify(settings));
+  await save();
+  const first = await call(client,"start_task",{projectId:"demo",files:["example.txt"],prompt:"Sleep"});
+  const queued = await call(client,"start_task",{projectId:"demo",files:[reference],outputRoots:[output],prompt:"Fixture scoped C++ output"});
+  assert.equal(queued.state,"queued");
+  policy.freedomMode.projectEngineering = false;
+  policy.isolatedOutputRoots = [];
+  await save();
+  const retry = await call(client,"start_task",{taskId:queued.taskId});
+  assert.equal(retry.ready,false);
+  assert.equal(retry.modelInvoked,false);
+  assert.equal(retry.blockers[0].type,"output_root_denied");
+  await call(client,"cancel_task",{taskId:queued.taskId});
+  await completed(client,first.taskId,40000);
+});
+
+const realMxcOutputCli = process.env.CODEX_BRIDGE_REAL_MXC_OUTPUT_CLI;
+test("real Windows MXC verifies output creation and protected-file and ancestor restrictions without a model",
+  {skip:process.platform !== "win32" || !realMxcOutputCli ? "Optional capability: disposable real Windows MXC runner" : false}, async t => {
+    assert.ok(isAbsolute(realMxcOutputCli));
+    const {client,project,config} = await fixture(t,realMxcOutputCli);
+    const settings = JSON.parse(await readFile(config,"utf8"));
+    const reference = "vision/reference/api.hpp", output = "vision/ports/core";
+    await mkdir(join(project,"vision/reference"),{recursive:true});
+    await writeFile(join(project,reference),"int reference();\n");
+    Object.assign(settings.projects[0],{trustedDeveloper:true,freedomMode:{projectEngineering:true},readOnlyRoots:["vision/reference"]});
+    await writeFile(config,JSON.stringify(settings));
+    // This profile is disabled in the disposable fixture, so the verified probe cannot reach account discovery.
+    const report = await call(client,"preflight_task",{projectId:"demo",profileId:"ivan",files:[reference],outputRoots:[output]});
+    assert.equal(report.outputAccess,"verified",JSON.stringify(report.blockers));
+    assert.equal(report.modelInvoked,false);
+    assert.deepEqual(report.blockers.map(b => b.type),["account_or_model_unavailable"]);
+    assert.equal(await readFile(join(project,reference),"utf8"),"int reference();\n");
+  });

@@ -3,7 +3,7 @@ import { copyFile, lstat, open, readFile, realpath, rename, unlink } from "node:
 import { join } from "node:path";
 import { canReserve, database, transaction } from "./engineering.js";
 import { checkedRemote, gitCommand, gitTarget, oidPattern, requireGitWrite } from "./git-workflow.js";
-import { allowsFile, BridgeError, ContentPolicyError, isArchivedPath, pickProject, redact, requireSafeText, safePath, samePath, type Project } from "./projects.js";
+import { allowsFile, BridgeError, ContentPolicyError, isArchivedPath, isProjectReadOnlyFile, isProjectReadOnlyRoot, pickProject, redact, requireSafeText, safePath, samePath, type Project } from "./projects.js";
 
 import { absent, binaryAllowed, readExactFile, requireStructuralText, structuralTextAllowed } from "./structural-files.js";
 import { structuralCommitReceipts } from "./structural-operations.js";
@@ -72,8 +72,8 @@ async function changedPaths(project: Project, from: string, to: string, inspectB
     const currentAllows = structuralTextAllowed(project, path, true) ||
       (receipt && (binaryAllowed(project, path, true) ||
         (project.workflowWriteFiles.includes(path) && !isArchivedPath(project, path)) ||
-        (receipt.checksum === null && !!project.directEngineering?.allowDelete && !project.readOnlyFiles.some(p => p.toLowerCase() === path.toLowerCase()))));
-    if (!match || !(inspectBlobs ? currentAllows : allowsFile(project, path, true))) throw new BridgeError("A Git change is outside the allowed regular files: " + path);
+        (receipt.checksum === null && !!project.directEngineering?.allowDelete && !isProjectReadOnlyFile(project, path))));
+    if (isProjectReadOnlyRoot(project, path) || !match || !(inspectBlobs ? currentAllows : allowsFile(project, path, true))) throw new BridgeError("A Git change is outside the allowed regular files: " + path);
     if (inspectBlobs && match[2] !== "000000" && !(receipt && binaryAllowed(project, path, true))) {
       if (!oidPattern.test(match[3])) throw new BridgeError("Unexpected outgoing Git object.");
       const { stdout } = await gitCommand(project, ["cat-file", "blob", match[3]]);
@@ -120,6 +120,7 @@ async function selectedFiles(project: Project, paths: string[], head: string, op
   if (new Set(paths.map(path => path.toLowerCase())).size !== paths.length) throw new BridgeError("Selected Git paths collide or repeat.");
   for (const path of paths) {
     safePath(path);
+    if (isProjectReadOnlyRoot(project,path)) throw new BridgeError("Git change targets a read-only project path: " + path);
     const mode = index.get(path) ?? "100644";
     if (!changes.has(path) || staged.has(path) || (index.has(path) && !flags.has("H " + path)) || !["100644", "100755"].includes(mode)) {
       throw new BridgeError("Select changed ordinary files with no pre-existing staged changes: " + path);
@@ -132,7 +133,7 @@ async function selectedFiles(project: Project, paths: string[], head: string, op
     if (deletion) {
       if (!index.has(path) || !project.directEngineering?.allowDelete ||
           (!ordinary && !binary && receipt?.after !== null) ||
-          project.readOnlyFiles.some(p => p.toLowerCase() === path.toLowerCase())) {
+          isProjectReadOnlyFile(project, path)) {
         throw new BridgeError("Deletion is outside project policy or lacks a structural receipt: " + path);
       }
       if (receipt?.after !== null) {
