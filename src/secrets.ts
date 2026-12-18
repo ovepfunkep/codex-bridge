@@ -1,3 +1,4 @@
+import { cmakePath, nativeCodeSuffix } from "./native-source.js";
 import { createHash } from "node:crypto";
 import ts from "typescript";
 
@@ -6,7 +7,7 @@ export type SecretDiagnostic = { code: "secret_detected" | "secret_review_requir
   confidence: Match["confidence"]; path?: string; line: number; column: number; findingId?: string };
 
 const sourceKinds = /\.(?:[cm]?[jt]sx?|jsonc?)$/i;
-const lexicalKinds = /\.(?:java|kt|kts|py|cs|go|rs|rb|php|swift|cpp|c|h|gradle|ps1|sh|bat|cmd)$/i;
+const lexicalKinds = /\.(?:java|kt|kts|py|cs|go|rs|rb|php|swift|gradle|ps1|sh|bat|cmd)$/i;
 const testPath = /(?:^|\/)(?:tests?|e2e|__tests__)(?:\/|$)|\.(?:test|spec)\./i;
 const credential = /(?:^|[_-])(?:api[_-]?key|(?:access[_-]?|refresh[_-]?|auth[_-]?)?token|password|passwd|(?:client[_-]?)?secret|private[_-]?key|authorization)$/i;
 const credentialName = (name: string) => credential.test(name.replace(/([a-z0-9])([A-Z])/g, "$1_$2"));
@@ -76,7 +77,7 @@ function analyze(text: string, path?: string): Match[] {
       ts.forEachChild(node, visit);
     }
     visit(file);
-  } else if (path && lexicalKinds.test(path)) {
+  } else if (path && (lexicalKinds.test(path) || nativeCodeSuffix.test(path))) {
     // Shared lexer for quoted literals in native sources. Names, calls and other expressions alone are harmless.
     const scanner = ts.createScanner(ts.ScriptTarget.Latest, true, ts.LanguageVariant.Standard, text);
     let key: string | undefined, assignment = false;
@@ -127,6 +128,14 @@ function analyze(text: string, path?: string): Match[] {
         }
       }
       offset += line.length + 1;
+    }
+  }
+  if (path && cmakePath.test(path)) {
+    for (const hit of text.matchAll(/^[ \t]*set\s*\(\s*([\w-]+)\s+(?:"((?:[^"\\\r\n]|\\.)*)"|([^\s()#"]+))/gim)) {
+      const value = hit[2] ?? hit[3];
+      const start = hit.index + hit[0].length - value.length - Number(hit[2] !== undefined);
+      if (!/^\$(?:ENV|CACHE)?\{[^}]+\}$/.test(value))
+        candidate(hit[1], value, start, start + value.length, true);
     }
   }
   for (const hit of text.matchAll(/\b(?:Bearer|Basic)[ \t]+([\w.=-]{8,})(?![\w.=-])/gi)) {

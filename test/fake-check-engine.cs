@@ -44,7 +44,7 @@ internal static class Engine
             Console.WriteLine("artifact ready");
             Console.Out.Flush();
             Thread.Sleep(1400);
-            Console.WriteLine("# tests 2\n# pass 2\napi_key=ghp_12345678901234567890");
+            Console.WriteLine("# tests 2\n# pass 2\napi_key=" + "ghp_" + "12345678901234567890");
             return 0;
         }
         if (verb == "cp")

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { link, lstat, mkdir, mkdtemp, readFile, realpath, rmdir, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rmdir, unlink } from "node:fs/promises";
+import { publishFile } from "./file-publication.js";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { gzip, gunzip } from "node:zlib";
@@ -160,7 +161,6 @@ async function saveArchivePreview(archiveId: string, checksum: string, remote: b
     head: plan.head, indexSha256: inputs.indexSha256, files: inputs.files }));
   const verified = await decodeArchive(data);
   if (verified.size !== inputs.files.length) throw new BridgeError("Archive verification failed.");
-  const temporary = join(root, "pending-" + randomUUID() + ".tmp");
   const destination = join(root, name);
   const archiveSha256 = digest(data);
   if (remote) {
@@ -169,17 +169,14 @@ async function saveArchivePreview(archiveId: string, checksum: string, remote: b
         digest(JSON.stringify([plan.head, current.indexSha256, roots, current.excludedFiles, manifest(current), ...(gitPlan ? [gitPlan.ref] : [])])) !== checksum ||
         !samePath(await workspaceExportRoot(), root)) throw new BridgeError("Archive inputs or export policy changed before publication.");
   }
-  await writeFile(temporary, data, { mode: 0o600, flag: "wx" });
   try {
-    try { await link(temporary, destination); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      const stat = await lstat(destination);
-      if (!stat.isFile() || stat.nlink !== 1 || stat.size !== data.length || !samePath(await realpath(destination), destination)
-          || digest(await readFile(destination)) !== archiveSha256) throw new BridgeError("Archive destination already exists with different bytes.");
-    }
-    db.prepare("UPDATE project_archive_plans SET archiveHash=? WHERE id=?").run(archiveSha256, archiveId);
-  } finally { await unlink(temporary); }
+    await publishFile(destination, data, archiveSha256);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    const existing = await readExactFile(root, name, data.length);
+    if (digest(existing) !== archiveSha256) throw new BridgeError("Archive destination already exists with different bytes.");
+  }
+  db.prepare("UPDATE project_archive_plans SET archiveHash=? WHERE id=?").run(archiveSha256, archiveId);
   const branch = gitPlan ? await saveArchiveBranch(archiveId, String(gitPlan.ref), String(plan.head), inputs) : undefined;
   return { archiveId, exportedFile: name, checksum, archiveSha256, verifiedFiles: verified.size, ...branch };
 }

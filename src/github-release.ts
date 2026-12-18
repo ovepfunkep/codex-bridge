@@ -3,6 +3,7 @@ import { z } from "zod";
 import { database } from "./engineering.js";
 import { gitCommand, oidPattern, requireGitWrite } from "./git-workflow.js";
 import { githubRepository } from "./github-actions.js";
+import { releaseWorkflowSnapshot, releaseWorkflowReceiptMatches } from "./release-workflow-policy.js";
 import { BridgeError, pickProject, redact, samePath, type Project } from "./projects.js";
 
 const integer = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
@@ -99,7 +100,7 @@ async function releasePlan(projectId: string, request: Request) {
   const { branch, repository, api } = client;
   const path = ".github/workflows/" + policy.file;
   const blob = (await gitCommand(project, ["cat-file", "blob", request.expectedHead + ":" + path])).stdout;
-  if (digest(blob) !== policy.sha256) throw new BridgeError("Workflow bytes differ from the locally approved SHA-256.");
+  const { workflowSha256 } = releaseWorkflowSnapshot(policy, digest(blob));
   const workflow = z.object({ id: integer, path: z.string(), state: z.literal("active") }).parse(
     await api("/actions/workflows/" + encodeURIComponent(policy.file)));
   if (workflow.path !== path) throw new BridgeError("The remote workflow identity changed.");
@@ -116,7 +117,7 @@ async function releasePlan(projectId: string, request: Request) {
     throw new BridgeError("Local and GitHub branch tips must both match the approved SHA.");
   }
   return { project, api, plan: { projectId, root: project.root, repository, branch, request, workflow: workflow.id, path,
-    workflowSha256: policy.sha256, draft } };
+    workflowSha256, draft } };
 }
 
 function dispatchDatabase() {
@@ -187,7 +188,7 @@ export async function releaseDispatchStatus(id: string, suppliedRunId?: number) 
   const project = await pickProject(String(row.project), []);
   const client = await checkedProject(project);
   if (!samePath(project.root, plan.root) || client.repository !== plan.repository ||
-      client.branch !== plan.branch || client.policies[plan.request.kind]?.sha256 !== plan.workflowSha256) {
+      client.branch !== plan.branch || !releaseWorkflowReceiptMatches(client.policies[plan.request.kind], plan)) {
     throw new BridgeError("Dispatch access is outside the current local policy.");
   }
   const runId = typeof row.run === "number" ? row.run : suppliedRunId;

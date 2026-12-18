@@ -1,13 +1,13 @@
 import { execFile } from "node:child_process";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { allowsFile, BridgeError, checkedRoot, gitExecutable, redact, samePath, type Project } from "./projects.js";
+import { allowsFile, BridgeError, checkedRoot, enforceBudget, gitExecutable, projectBudgets, ContentPolicyError, redact, samePath, type Project } from "./projects.js";
 
 export const oidPattern = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 export type GitTarget = { branch: string | null; head: string; matchesPolicy: boolean };
 
 export async function gitCommand(project: Project, args: string[], options: {
-  input?: string | Buffer; index?: string; tolerate?: number[]; network?: boolean; signal?: AbortSignal; snapshot?: boolean; reviewRead?: boolean;
+  input?: string | Buffer; index?: string; tolerate?: number[]; network?: boolean; signal?: AbortSignal; snapshot?: boolean; reviewRead?: boolean; blobBytes?: number;
 } = {}) {
   const git = await gitExecutable();
   const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
@@ -29,14 +29,15 @@ export async function gitCommand(project: Project, args: string[], options: {
   if (!options.index && !["apply", "update-ref", "push"].includes(args[0])) env.GIT_OPTIONAL_LOCKS = "0";
   if (options.network) config.push("credential.helper=", "credential.helper=manager", "credential.interactive=never",
     "http.followRedirects=false", "http.sslVerify=true", "http.extraHeader=");
-  return new Promise<{ stdout: string; code: number }>((resolve, reject) => {
+  return new Promise<{ stdout: string; stdoutBytes: Buffer; code: number }>((resolve, reject) => {
     const child = execFile(git, ["--no-pager", "--literal-pathspecs", ...config.flatMap((value) => ["-c", value]), ...args],
-      { cwd: project.root, env, windowsHide: true, maxBuffer: 768 * 1024, timeout: options.network || options.snapshot || options.reviewRead ? 45_000 : 10_000,
+      { cwd: project.root, env, windowsHide: true, encoding: "buffer", maxBuffer: options.blobBytes ?? projectBudgets(project).gitMetadataBytes, timeout: options.network || options.snapshot || options.reviewRead ? 45_000 : 10_000,
         signal: options.signal },
-      (error, stdout, stderr) => {
+      (error, output, errors) => {
+        const stderr = errors.toString("utf8");
         const code = error?.code;
         if (!error || (typeof code === "number" && options.tolerate?.includes(code))) {
-          resolve({ stdout, code: typeof code === "number" ? code : 0 });
+          resolve({ stdout: options.blobBytes === undefined ? output.toString("utf8") : "", stdoutBytes: output, code: typeof code === "number" ? code : 0 });
         } else {
           if (args[0] === "apply") reject(new BridgeError("Git rejected the patch: " + redact(stderr.trim()).slice(0, 750)));
           else {
@@ -62,6 +63,21 @@ export async function gitCommand(project: Project, args: string[], options: {
     child.stdin?.on("error", () => {});
     child.stdin?.end(options.input);
   });
+}
+
+export async function readGitBlob(project: Project, oid: string, path: string, limit: number, signal?: AbortSignal) {
+  if (!oidPattern.test(oid)) throw new BridgeError("Unexpected Git object.");
+  const size = Number((await gitCommand(project, ["cat-file", "-s", oid], {signal, reviewRead: true})).stdout.trim());
+  if (!Number.isSafeInteger(size) || size < 0) throw new BridgeError("Invalid Git object size.");
+  enforceBudget(size, limit, "git_blob_bytes", path);
+  const {stdoutBytes} = await gitCommand(project, ["cat-file", "blob", oid], {signal, reviewRead: true, blobBytes: Math.max(size, 4096)});
+  if (stdoutBytes.length !== size) throw new BridgeError("Git object size differs from its header.");
+  return stdoutBytes;
+}
+
+export function decodeGitText(bytes: Buffer, path: string) {
+  try { return new TextDecoder("utf-8", {fatal: true, ignoreBOM: true}).decode(bytes); }
+  catch { throw new ContentPolicyError({code: "invalid_utf8", rule: "git_blob_decode", path}); }
 }
 
 async function gitRoot(project: Project) {

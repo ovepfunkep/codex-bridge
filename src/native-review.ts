@@ -28,7 +28,7 @@ export async function nativeReview(cwd: string, profile: CodexProfile, options: 
   if (signal.aborted) {
     return { ...outcome, state: cancelled() ? "cancelled" : "timed_out", error: cancelled() ? "CANCEL_REQUESTED" : "CODEX_TIMEOUT" };
   }
-  const server = new AppServer(cwd, false, signal, profile, options);
+  const server = await AppServer.launch(cwd, false, signal, profile, options);
   let sessionId: string | undefined, turnId: string | undefined;
   let lastUsage: Outcome["usage"];
   let reviewText: string | undefined;
@@ -103,7 +103,8 @@ export async function nativeReview(cwd: string, profile: CodexProfile, options: 
       outcome.state = cancelled() ? "cancelled" : "timed_out";
       outcome.error = cancelled() ? "CANCEL_REQUESTED" : "CODEX_TIMEOUT";
     }
-    const closed = await server.close(outcome.state !== "completed");
+    const closed = await server.close(outcome.state !== "completed",
+      () => !!turnId && terminal?.id === turnId && ["completed", "interrupted", "failed"].includes(terminal.status));
     outcome.exitCode = closed.exitCode;
     if (!closed.confirmed) {
       outcome.state = "failed";

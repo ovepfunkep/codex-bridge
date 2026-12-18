@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, opendir, realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { allowsFile, BridgeError, checkedDirectory, isArchivedPath, freedomMediaPath, projectFileLimit, requireSafeText, safePath, samePath, type Project } from "./projects.js";
+import { allowsEngineeringFile, allowsFile, BridgeError, ContentPolicyError, enforceBudget, checkedDirectory, isArchivedPath, isProjectReadOnlyFile, freedomMediaPath, projectEngineeringEnabled, projectBudgets, projectFileLimit, requireSafeText, safePath, samePath, type Project } from "./projects.js";
 
 export const sha = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 export const absent = async (path: string) => await lstat(path).then(() => false, (err: NodeJS.ErrnoException) => {
@@ -11,12 +11,19 @@ export const absent = async (path: string) => await lstat(path).then(() => false
 });
 
 export async function readExactFile(root: string, path: string, maxBytes: number) {
-  const absolute = join(root, safePath(path));
+  return readPhysicalFile(join(root, safePath(path)), maxBytes, path);
+}
+
+// The caller supplies an authorized absolute name. Project-relative inputs
+// always enter through readExactFile and its path policy above.
+export async function readPhysicalFile(absolute: string, maxBytes: number, label: string) {
   const old = await lstat(absolute);
-  if (!old.isFile() || old.nlink !== 1 || old.size > maxBytes || !samePath(await realpath(absolute), absolute)) {
-    throw new BridgeError("Linked, oversized or non-regular file: " + path);
-  }
-  const file = await open(absolute, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  if (old.isSymbolicLink() || !samePath(await realpath(absolute), absolute))
+    throw new ContentPolicyError({code: "linked_path", rule: "physical_file", path: label});
+  if (!old.isFile()) throw new ContentPolicyError({code: "not_regular_file", rule: "physical_file", path: label});
+  if (old.nlink !== 1) throw new ContentPolicyError({code: "hardlinked_file", rule: "physical_file", path: label});
+  enforceBudget(old.size, maxBytes, "physical_file_bytes", label);
+  const file = await open(absolute, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
     const opened = await file.stat();
     if (!opened.isFile() || opened.nlink !== 1 || opened.ino !== old.ino || opened.dev !== old.dev ||
@@ -38,16 +45,20 @@ export async function readExactFile(root: string, path: string, maxBytes: number
 }
 
 export function binaryAllowed(project: Project, path: string, write = false) {
-  const key = process.platform === "win32" ? path.toLowerCase() : path;
   return !isArchivedPath(project, path) && (project.binaryResources.includes(safePath(path)) || freedomMediaPath(project, path)) &&
-    (!write || !project.readOnlyFiles.some(item => (process.platform === "win32" ? item.toLowerCase() : item) === key));
+    (!write || !isProjectReadOnlyFile(project,path));
+}
+
+export function engineeringResourceAllowed(project: Project, path: string, write = false) {
+  return project.trustedDeveloper && binaryAllowed(project,path,write) &&
+    (!projectEngineeringEnabled(project) || allowsEngineeringFile(project,path,write));
 }
 
 export function structuralTextAllowed(project: Project, path: string, write = false) {
   const valid = safePath(path);
-  const readonly = project.readOnlyFiles.some(item => process.platform === "win32" ? item.toLowerCase() === path.toLowerCase() : item === path);
+  if (write && isProjectReadOnlyFile(project,path)) return false;
   return allowsFile(project, path, write) || (!isArchivedPath(project, path) && !valid.startsWith(".github/") &&
-    (!write || !readonly) && project.structuralTextFiles.includes(valid));
+    project.structuralTextFiles.includes(valid));
 }
 
 export function validateFreedomMedia(project: Project, path: string, data: Buffer) {
@@ -68,7 +79,7 @@ export function validateFreedomMedia(project: Project, path: string, data: Buffe
 
 export async function approvedStructuralFile(project: Project, path: string, write = false) {
   if (binaryAllowed(project, path, write)) {
-    const bytes = await readExactFile(project.root, path, 4 * 1024 * 1024);
+    const bytes = await readExactFile(project.root, path, projectBudgets(project).binaryFileBytes);
     validateFreedomMedia(project, path, bytes);
     return bytes;
   }

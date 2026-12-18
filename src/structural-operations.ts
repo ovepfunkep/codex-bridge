@@ -1,5 +1,7 @@
+import { isProjectReadOnlyRoot, overlapsReadOnlyRoot } from "./projects.js";
 import { randomUUID } from "node:crypto";
-import { link, mkdir, open, rename, unlink, writeFile } from "node:fs/promises";
+import { mkdir, open, rename, unlink, writeFile } from "node:fs/promises";
+import { publishFile } from "./file-publication.js";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { canReserve, database, healthyOwner, transaction } from "./engineering.js";
@@ -7,7 +9,7 @@ import { gitCommand, requireGitWrite } from "./git-workflow.js";
 import { archivedFiles } from "./project-archive.js";
 import { absent, approvedStructuralFile, binaryAllowed, listTree, readExactFile, sha, structuralTextAllowed } from "./structural-files.js";
 import { BridgeError, buildRecipe, checkedDirectory, checkedRoot, configPath, isArchivedPath, pickProject,
-  projectId, relativePath, requireSafeText, safePath, samePath, stateRoot, taskId, validateConfiguration, type Project } from "./projects.js";
+  projectId, relativePath, requireSafeText, safePath, samePath, stateRoot, taskId, validateConfigurationWithSdkRegistry, type Project } from "./projects.js";
 
 const checksum = z.string().regex(/^[a-f0-9]{64}$/);
 const pair = { source: relativePath, destination: relativePath };
@@ -80,7 +82,7 @@ async function configChange(projectId: string, request: Extract<Request, { kind:
     }
     project.directEngineering.localChecks = request.localChecks;
   }
-  validateConfiguration(document);
+  await validateConfigurationWithSdkRegistry(document);
   const next = Buffer.from(JSON.stringify(document, null, 2) + "\n");
   if (next.length > 128 * 1024) throw new BridgeError("Updated project policy exceeds the local configuration limit.");
   return { original, next };
@@ -91,7 +93,7 @@ function requireStructurePolicy(project: Project, request: Request, entries: Ent
   if (!project.trustedDeveloper || !project.allowTasks || !engineering) throw new BridgeError("Structural operations require Trusted Developer.");
   if (request.kind === "write_workflow") {
     const path = safePath(request.path);
-    if (!project.workflowWriteFiles.includes(path) || isArchivedPath(project, path)) {
+    if (!project.workflowWriteFiles.includes(path) || isArchivedPath(project, path) || isProjectReadOnlyRoot(project, path)) {
       throw new BridgeError("Workflow is outside the owner-approved protected file list.");
     }
     if (request.expectedSha256 === null && !engineering.allowCreate) throw new BridgeError("Workflow creation is not permitted.");
@@ -104,7 +106,8 @@ function requireStructurePolicy(project: Project, request: Request, entries: Ent
     }
   } else if (request.kind === "rename_tree" || request.kind === "remove_tree") {
     if (!engineering.allowDelete || (request.kind === "rename_tree" && !engineering.allowCreate) ||
-        isArchivedPath(project, request.source) || (request.kind === "rename_tree" && isArchivedPath(project, request.destination))) {
+        isArchivedPath(project, request.source) || overlapsReadOnlyRoot(project, request.source) ||
+        (request.kind === "rename_tree" && (isArchivedPath(project, request.destination) || overlapsReadOnlyRoot(project, request.destination)))) {
       throw new BridgeError("Tree operations require local creation or deletion permission.");
     }
     for (const { path } of entries) {
@@ -214,12 +217,6 @@ async function assertTree(path: string, original: string, plan: Plan) {
   }
 }
 
-async function exclusiveFile(path: string, scratch: string, data: Buffer) {
-  const temporary = join(scratch, "pending-" + randomUUID());
-  await writeFile(temporary, data, { mode: 0o600, flag: "wx" });
-  try { await link(temporary, path); } finally { await unlink(temporary); }
-}
-
 async function swapPolicy(expected: string, value: Buffer, id: string, recover = false) {
   const lock = configPath + ".bridge.lock";
   if (recover && !await absent(lock)) {
@@ -288,7 +285,7 @@ export async function applyStructure(id: string, checksum: string, expectedHead?
         if (sha(await readExactFile(scratch, "original", 128 * 1024)) !== plan.beforeSha256) throw new BridgeError("Workflow changed during transfer; original retained for recovery.");
       }
       mutated = true;
-      await exclusiveFile(path, scratch, next!);
+      await publishFile(path, next!, plan.afterSha256!);
       if (sha(await readExactFile(project.root, request.path, 128 * 1024)) !== plan.afterSha256) throw new BridgeError("Workflow verification failed.");
     } else if (request.kind === "copy_binary" || request.kind === "move_binary") {
       const target = await destination(project, request.destination);
@@ -298,7 +295,7 @@ export async function applyStructure(id: string, checksum: string, expectedHead?
         if (sha(await readExactFile(scratch, "original", 4 * 1024 * 1024)) !== plan.afterSha256) throw new BridgeError("Source changed during transfer; original retained for recovery.");
       }
       mutated = true;
-      await exclusiveFile(target, scratch, next!);
+      await publishFile(target, next!, plan.afterSha256!);
       if (sha(await readExactFile(project.root, request.destination, 4 * 1024 * 1024)) !== plan.afterSha256) throw new BridgeError("Destination verification failed.");
     } else {
       mutated = true;
@@ -340,6 +337,15 @@ export async function recoverStructure(id: string, checksum: string, expectedHea
   const plan = JSON.parse(record.plan) as Plan;
   const request = plan.request;
   const authorization = structuralAuthorization(request, expectedHead);
+  if (request.kind === "rename_tree" || request.kind === "remove_tree") {
+    if (overlapsReadOnlyRoot(project, request.source) ||
+        (request.kind === "rename_tree" && overlapsReadOnlyRoot(project, request.destination)))
+      throw new BridgeError("Recovery would mutate a read-only project tree.");
+  } else if (request.kind !== "update_project_policy" &&
+      (isProjectReadOnlyRoot(project, request.kind === "write_workflow" ? request.path : request.destination) ||
+       (request.kind === "move_binary" && isProjectReadOnlyRoot(project, request.source)))) {
+    throw new BridgeError("Recovery would mutate a read-only project path.");
+  }
   if (expectedHead !== undefined && expectedHead !== plan.head) throw new BridgeError("HEAD does not match the structural preview.");
   if (expectedHead !== undefined) requireStructurePolicy(project, request, plan.entries);
   if (await checkout(project, plan.head) !== plan.index) throw new BridgeError("Git index changed since the structural preview.");
@@ -364,7 +370,7 @@ export async function recoverStructure(id: string, checksum: string, expectedHea
         if (sha(current) !== plan.afterSha256) throw new BridgeError("Newer owner configuration changes block recovery.");
         const old = await readExactFile(scratch, "original", 128 * 1024);
         if (sha(old) !== plan.beforeSha256) throw new BridgeError("The original configuration backup changed.");
-        validateConfiguration(JSON.parse(old.toString("utf8").replace(/^\uFEFF/, "")));
+        await validateConfigurationWithSdkRegistry(JSON.parse(old.toString("utf8").replace(/^\uFEFF/, "")));
         await swapPolicy(plan.afterSha256!, old, id, true);
       }
     } else if (request.kind === "rename_tree" || request.kind === "remove_tree") {
@@ -407,7 +413,7 @@ export async function recoverStructure(id: string, checksum: string, expectedHea
       }
       if (old && oldPath) {
         const target = isWorkflow ? absolute : await destination(project, oldPath);
-        await exclusiveFile(target, scratch, old);
+        await publishFile(target, old, oldHash!);
         if (sha(await readExactFile(project.root, oldPath, limit)) !== oldHash) throw new BridgeError("Recovered file verification failed.");
       }
     }

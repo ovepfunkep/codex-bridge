@@ -15,6 +15,12 @@ export const lastBrowserRun = z.object({
   failedTests: z.array(z.string().regex(/^[0-9a-f-]{12,100}$/i)).min(1).max(1000),
 });
 
+export function browserCheckTimeout(timeoutSeconds: number | null, fullBrowserTimeoutSeconds: number | null | undefined,
+    selection?: z.infer<typeof browserSelection>) {
+  const targeted = selection?.file || selection?.name || selection?.failedFromCheckRunId;
+  return targeted || fullBrowserTimeoutSeconds === undefined ? timeoutSeconds : fullBrowserTimeoutSeconds;
+}
+
 export const browserRecipe = String.raw`
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false

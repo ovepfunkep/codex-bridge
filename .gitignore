@@ -1,6 +1,8 @@
 node_modules/
-.pnpm-store/
 plugins/codex-bridge/dist/
-.bridge-test-*/
+bridge-runtime/
+.bridge-*/
 .pnpm-store/
 test/fake-codex.exe
+.env
+.env.*

@@ -31,6 +31,32 @@ foreach ($path in @($node, $codex)) {
     }
 }
 
+function Get-BridgeActivity {
+    $probe = [Diagnostics.ProcessStartInfo]::new($node)
+    $probe.UseShellExecute = $false
+    $probe.CreateNoWindow = $true
+    $probe.RedirectStandardOutput = $true
+    $probe.RedirectStandardError = $true
+    $probe.ArgumentList.Add($bundle)
+    $probe.ArgumentList.Add('active-tasks')
+    $null = $probe.Environment.Remove('CODEX_BRIDGE_TUNNEL_RUNTIME_KEY')
+    $child = $null
+    try {
+        $child = [Diagnostics.Process]::Start($probe)
+        $output = $child.StandardOutput.ReadToEndAsync()
+        $null = $child.StandardError.ReadToEndAsync()
+        if (!$child.WaitForExit(6000)) {
+            $child.Kill($true)
+            $null = $child.WaitForExit(2500)
+            return
+        }
+        if ($child.ExitCode -ne 0) { return }
+        $count = 0
+        if ([int]::TryParse($output.GetAwaiter().GetResult().Trim(),[ref]$count) -and $count -ge 0) { return $count }
+    } catch { return }
+    finally { if ($child) { $child.Dispose() } }
+}
+
 # Use forward slashes because the client's stdio command uses shell-style quoting.
 $mcpCommand = '"{0}" "{1}"' -f $node.Replace('\', '/'), $bundle.Replace('\', '/')
 $profileDir = Join-Path ([IO.Path]::GetTempPath()) ('codex-bridge-tunnel-' + [guid]::NewGuid().ToString('N'))
@@ -38,7 +64,8 @@ $profileFile = Join-Path $profileDir 'codex-bridge.yaml'
 $envKey = 'CODEX_BRIDGE_TUNNEL_RUNTIME_KEY'
 $savedKey = [Environment]::GetEnvironmentVariable($envKey, 'Process')
 $bridgeEnvironment = @{}
-foreach ($name in @('CODEX_BRIDGE_CLI', 'CODEX_BRIDGE_GIT', 'CODEX_BRIDGE_CONFIG', 'CODEX_BRIDGE_STATE')) {
+$notificationKey = 'CODEX_BRIDGE_INTERACTIVE_NOTIFICATIONS'
+foreach ($name in @('CODEX_BRIDGE_CLI', 'CODEX_BRIDGE_GIT', 'CODEX_BRIDGE_CONFIG', 'CODEX_BRIDGE_STATE', $notificationKey)) {
     $bridgeEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
 
@@ -56,7 +83,7 @@ try {
         control_plane = @{
             base_url = 'https://api.openai.com'
             tunnel_id = $TunnelId
-            api_key = "env:$envKey"
+            api_key = ('env:' + $envKey)
         }
         health = @{ listen_addr = '127.0.0.1:0' }
         admin_ui = @{ open_browser = $false }
@@ -83,6 +110,8 @@ try {
     $env:CODEX_BRIDGE_CLI = $codex
     if ($ProjectConfig) { $env:CODEX_BRIDGE_CONFIG = $ProjectConfig }
     if ($StateDirectory) { $env:CODEX_BRIDGE_STATE = $StateDirectory }
+    $interactive = !$Doctor -and [Environment]::UserInteractive -and [Diagnostics.Process]::GetCurrentProcess().SessionId -gt 0
+    [Environment]::SetEnvironmentVariable($notificationKey, $(if ($interactive) { '1' } else { $null }), 'Process')
     if ($Managed -or $Doctor) {
         if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'Use PowerShell 7 (pwsh) for managed operation.' }
         if (-not $ProtectedKey -or -not $ControlDirectory) { throw 'Managed operation requires the saved protected key and a control directory.' }
@@ -94,7 +123,7 @@ try {
         $info.CreateNoWindow = $true
         $info.Environment.Clear()
         foreach ($name in @('PATH','PATHEXT','SYSTEMROOT','WINDIR','USERPROFILE','HOME','LOCALAPPDATA','APPDATA','TEMP','TMP',
-            'CODEX_BRIDGE_CLI','CODEX_BRIDGE_GIT','CODEX_BRIDGE_CONFIG','CODEX_BRIDGE_STATE',$envKey)) {
+            'CODEX_BRIDGE_CLI','CODEX_BRIDGE_GIT','CODEX_BRIDGE_CONFIG','CODEX_BRIDGE_STATE',$notificationKey,$envKey)) {
             $value = [Environment]::GetEnvironmentVariable($name, 'Process')
             if ($value) { $info.Environment[$name] = $value }
         }
@@ -133,7 +162,7 @@ try {
                     $stop = Test-Path -LiteralPath $stopFile
                     $ready = $false
                     if (Test-Path -LiteralPath $healthFile -PathType Leaf) {
-                        $url = (Get-Content -LiteralPath $healthFile -Raw).Trim()
+                        $url = ([string](Get-Content -LiteralPath $healthFile -Raw -ErrorAction SilentlyContinue)).Trim()
                         if ($url -match '^http://127\.0\.0\.1:[0-9]{1,5}/?$') {
                             try {
                                 $probe = Invoke-WebRequest ($url.TrimEnd('/') + '/readyz') -TimeoutSec 3 -NoProxy -MaximumRedirection 0
@@ -144,9 +173,9 @@ try {
                     if ($ready) { $unreadySince = [DateTime]::UtcNow }
                     $status = if ($ready) { 'ready' } else { 'waiting_for_connection_or_worker' }
                     if ($stop -or (([DateTime]::UtcNow - $unreadySince).TotalSeconds -gt 120)) {
-                        $active = & $node $bundle active-tasks 2>$null
-                        if ($LASTEXITCODE -eq 0 -and "$active" -eq '0') { break }
-                        $status = 'waiting_for_active_tasks'
+                        $active = Get-BridgeActivity
+                        if ($null -ne $active -and $active -eq 0) { break }
+                        $status = if ($null -eq $active) { 'activity_unverified' } else { 'waiting_for_active_operations' }
                     }
                     [IO.File]::WriteAllText($statusFile, $status)
                 }

@@ -1,10 +1,12 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { z } from "zod";
 import { database, healthyOwner, transaction } from "./engineering.js";
 import { dependencyFingerprint, npmDependencyPlan, npmInstallArgs, rawDependencyLockHash, type NpmDependencyPlan } from "./npm-dependencies.js";
-import { BridgeError, checkedRoot, configuration, redact, samePath, stateRoot, type Project } from "./projects.js";
+import { BridgeError, checkedRoot, configuration, redact, samePath, sdkRecipe, stateRoot, type Project } from "./projects.js";
 import { absent, readExactFile } from "./structural-files.js";
 
 type Policy = NonNullable<NonNullable<Project["buildRunner"]>["dependencyCache"]>;
@@ -13,6 +15,207 @@ const imagePattern = /^sha256:[a-f0-9]{64}$/;
 const receiptSchema = z.strictObject({ key: z.string().regex(/^[a-f0-9]{64}$/), image: z.string().regex(imagePattern) });
 const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const timeout = 300_000;
+
+type SdkId = z.infer<typeof sdkRecipe>;
+type SdkPin = NonNullable<NonNullable<Awaited<ReturnType<typeof configuration>>["buildRunner"]>["sdkPackages"]>;
+const sdkRecipes = {
+  "opencv-4.12.0-windows-x64": {
+    name: "opencv-4.12.0-windows.exe", variable: "BRIDGE_OPENCV_WINDOWS_X64_PACKAGE",
+    url: "https://github.com/opencv/opencv/releases/download/4.12.0/opencv-4.12.0-windows.exe", limit: 512 * 1024 ** 2,
+  },
+  "opencv-4.12.0-android-arm64": {
+    name: "opencv-4.12.0.aar", variable: "BRIDGE_OPENCV_ANDROID_AAR",
+    url: "https://repo.maven.apache.org/maven2/org/opencv/opencv/4.12.0/opencv-4.12.0.aar", limit: 256 * 1024 ** 2,
+  },
+  "opencv-4.12.0-android-sdk-zip": {
+    name: "opencv-4.12.0-android-sdk.zip", variable: "BRIDGE_OPENCV_ANDROID_SDK_ZIP",
+    url: "https://github.com/opencv/opencv/releases/download/4.12.0/opencv-4.12.0-android-sdk.zip", limit: 512 * 1024 ** 2,
+  },
+} as const;
+const sdkCache = join(stateRoot, "sdk-packages");
+
+export function sdkInputsForCheck(project: Project, checkId: string): SdkId[] {
+  const inputs = project.buildRunner?.sdkInputs;
+  return inputs && Object.hasOwn(inputs, checkId) ? inputs[checkId] : [];
+}
+
+function isWithin(parent: string, child: string) {
+  const path = relative(parent, child);
+  return !isAbsolute(path) && !path.split(/[\\/]/).includes("..");
+}
+
+function sdkCachePath(projects: Project[], id: SdkId, sha256: string) {
+  sdkRecipe.parse(id);
+  if (!/^[a-f0-9]{64}$/.test(sha256)) throw new BridgeError("SDK_PIN_MISSING: configure the official SDK SHA-256 locally.");
+  if (projects.some(project => isWithin(project.root, sdkCache) || isWithin(sdkCache, project.root))) {
+    throw new BridgeError("SDK_CACHE_PATH_OVERLAP: the SDK cache must be outside project roots.");
+  }
+  if (/[,\r\n\[\]{}*?]/.test(sdkCache)) {
+    throw new BridgeError("SDK_CACHE_PATH_SYNTAX: the SDK cache must be suitable for literal sandbox mounts.");
+  }
+  return join(sdkCache, id, sha256);
+}
+
+async function verifySdkFile(directory: string, id: SdkId, sha256: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const recipe = sdkRecipes[id];
+  // On Windows a physical-path lookup for an absent directory can fail with
+  // a different error than lstat. Preserve the missing/invalid distinction.
+  const directoryStat = await lstat(directory);
+  if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink())
+    throw new BridgeError("SDK_CACHE_INVALID: unexpected SDK package directory.");
+  const path = join(await checkedRoot(directory), recipe.name);
+  const before = await lstat(path);
+  if (!before.isFile() || before.nlink !== 1 || before.size <= 0 || before.size > recipe.limit ||
+      !samePath(path, await realpath(path))) throw new BridgeError("SDK_CACHE_INVALID: unexpected SDK package file.");
+  const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const opened = await handle.stat();
+    const unchanged = (stat: typeof before) => stat.isFile() && stat.nlink === 1 && stat.dev === before.dev &&
+      stat.ino === before.ino && stat.size === before.size && stat.mtimeMs === before.mtimeMs && stat.ctimeMs === before.ctimeMs;
+    if (!unchanged(opened)) throw new BridgeError("SDK_CACHE_INVALID: SDK package changed during verification.");
+    const hash = createHash("sha256");
+    for await (const bytes of handle.createReadStream({ autoClose: false, end: opened.size - 1, signal })) hash.update(bytes);
+    if (hash.digest("hex") !== sha256 || !unchanged(await lstat(path)) || !samePath(path, await realpath(path))) {
+      throw new BridgeError("SDK_CACHE_INVALID: SDK package SHA-256 differs from the owner pin.");
+    }
+    return { id, sha256, bytes: before.size, path, name: recipe.name, variable: recipe.variable };
+  } finally { await handle.close(); }
+}
+
+function sdkStatus(error: unknown) {
+  return (error as NodeJS.ErrnoException)?.code === "ENOENT" ? "missing" : "invalid";
+}
+
+export async function sdkInventory(project: Project, checkId?: string, signal?: AbortSignal) {
+  const config = await configuration();
+  const inputs = project.buildRunner?.sdkInputs ?? {};
+  const ids = [...new Set(checkId ? sdkInputsForCheck(project, checkId) : Object.values(inputs).flat())];
+  const packages = await Promise.all(ids.map(async id => {
+    const recipe = sdkRecipes[id], pin = config.buildRunner?.sdkPackages?.[id];
+    const base = { id, source: recipe.url, filename: recipe.name, sha256: pin ?? null,
+      checks: Object.keys(inputs).filter(check => inputs[check].includes(id)) };
+    if (!pin) return { ...base, status: "pin_missing", remedy: "Set an independently verified SHA-256 in the local SDK registry." };
+    try {
+      const { bytes } = await verifySdkFile(sdkCachePath(config.projects, id, pin), id, pin, signal);
+      return { ...base, bytes, status: "ready" };
+    } catch (error) {
+      signal?.throwIfAborted();
+      const status = sdkStatus(error);
+      const errno = (error as NodeJS.ErrnoException)?.code;
+      const reasonCode = typeof errno === "string" && /^[A-Z][A-Z0-9_]{1,39}$/.test(errno) ? errno
+        : error instanceof BridgeError ? /^SDK_[A-Z_]+(?=:)/.exec(error.message)?.[0] ?? "SDK_PATH_VERIFICATION_FAILED"
+        : "SDK_VERIFICATION_FAILED";
+      return { ...base, status, reasonCode, remedy: status === "missing" ? "Run provision-sdk " + id + " in the local owner terminal."
+        : "Check the dedicated cache path and remove damaged bytes locally before provisioning." };
+    }
+  }));
+  return { ready: packages.every(pkg => pkg.status === "ready"), packages };
+}
+
+export async function checkedSdkInputs(project: Project, checkId: string, signal?: AbortSignal) {
+  const ids = sdkInputsForCheck(project, checkId);
+  if (!ids.length) return [];
+  const config = await configuration();
+  const current = config.projects.find(item => item.id === project.id);
+  if (!current?.trustedDeveloper || !current.allowTasks ||
+      JSON.stringify(sdkInputsForCheck(current, checkId)) !== JSON.stringify(ids)) {
+    throw new BridgeError("SDK_POLICY_CHANGED: SDK input registration changed. Submit the check again.");
+  }
+  return Promise.all(ids.map(async id => {
+    const pin = config.buildRunner?.sdkPackages?.[id];
+    if (!pin) throw new BridgeError("SDK_PIN_MISSING: configure a local SHA-256 pin for " + id + ".");
+    const directory = sdkCachePath(config.projects, id, pin);
+    try { return await verifySdkFile(directory, id, pin, signal); }
+    catch (error) {
+      signal?.throwIfAborted();
+      if (sdkStatus(error) === "missing")
+        throw new BridgeError("SDK_CACHE_MISSING: run provision-sdk " + id + " in the local owner terminal.");
+      throw new BridgeError("SDK_CACHE_INVALID: inspect the dedicated cache for " + id + " and remove damaged bytes locally before provisioning.");
+    }
+  }));
+}
+
+async function sdkResponse(id: SdkId, signal: AbortSignal, request: typeof fetch) {
+  const options = { signal, redirect: "manual", credentials: "omit" } as const;
+  const initial = await request(sdkRecipes[id].url, options);
+  if (id !== "opencv-4.12.0-windows-x64" || ![301, 302, 303, 307, 308].includes(initial.status)) return initial;
+  await initial.body?.cancel();
+  const location = initial.headers.get("location");
+  const url = location && URL.canParse(location) ? new URL(location) : null;
+  if (!url || url.origin !== "https://release-assets.githubusercontent.com" || url.username || url.password ||
+      url.hash || !/^\/github-production-release-asset\/5108051\/[\w-]+$/.test(url.pathname)) {
+    throw new BridgeError("SDK_SOURCE_UNVERIFIED: GitHub redirected outside the official OpenCV release asset endpoint.");
+  }
+  return request(url, options);
+}
+
+// Only the independently launched local CLI calls this function. Checks can verify and consume existing bytes.
+export async function provisionSdk(id: SdkId, request: typeof fetch = fetch) {
+  const config = await configuration();
+  const pins: SdkPin = config.buildRunner?.sdkPackages ?? {};
+  const pin = pins[id];
+  if (!pin) throw new BridgeError("SDK_PIN_MISSING: configure the official SDK SHA-256 locally.");
+  const target = sdkCachePath(config.projects, id, pin);
+  try { return sdkProvisionResult(await verifySdkFile(target, id, pin), "cache"); }
+  catch (error) {
+    if (!await absent(target)) throw new BridgeError("SDK_CACHE_INVALID: remove the damaged cache entry locally before provisioning.");
+    if (sdkStatus(error) !== "missing") throw error;
+  }
+  await mkdir(stateRoot, { recursive: true, mode: 0o700 });
+  await checkedRoot(stateRoot);
+  const parent = join(sdkCache, id);
+  for (const directory of [sdkCache, parent]) {
+    await mkdir(directory, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "EEXIST") throw error;
+    });
+    await checkedRoot(directory);
+  }
+  // Concurrent installs of the same pin can safely share the winner's immutable, verified entry.
+  return lease(parent, pin, () => false, async () => {
+    if (!await absent(target)) return sdkProvisionResult(await verifySdkFile(target, id, pin), "cache");
+    const staging = await mkdtemp(join(parent, "pending-"));
+    const recipe = sdkRecipes[id];
+    const path = join(staging, recipe.name);
+    try {
+      const response = await sdkResponse(id, AbortSignal.timeout(timeout), request);
+      if (response.status !== 200 || !response.body) {
+        await response.body?.cancel();
+        throw new BridgeError("SDK_DOWNLOAD_FAILED: the official server did not return a complete package.");
+      }
+      // The public file is read through an isolated bind mount by a different UID on Linux.
+      const handle = await open(path, "wx", 0o644);
+      const reader = response.body.getReader();
+      try {
+        let total = 0;
+        for (;;) {
+          const part = await reader.read();
+          if (part.done) break;
+          total += part.value.byteLength;
+          if (total > recipe.limit) throw new BridgeError("SDK_DOWNLOAD_LIMIT: the download exceeded the recipe byte limit.");
+          await handle.writeFile(part.value);
+        }
+        await handle.sync();
+      } finally {
+        await reader.cancel().catch(() => undefined);
+        await handle.close();
+      }
+      const verified = await verifySdkFile(staging, id, pin);
+      const latest = await configuration();
+      if (latest.buildRunner?.sdkPackages?.[id] !== pin || sdkCachePath(latest.projects, id, pin) !== target)
+        throw new BridgeError("SDK_POLICY_CHANGED: the owner's SDK registration changed during download.");
+      await rename(staging, target);
+      return sdkProvisionResult(verified, "prepared");
+    } finally {
+      await unlink(path).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });
+      await rmdir(staging).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });
+    }
+  });
+}
+
+function sdkProvisionResult({ id, sha256, bytes }: Awaited<ReturnType<typeof verifySdkFile>>, source: "cache" | "prepared") {
+  return { id, sha256, bytes, source };
+}
 
 async function cacheRoot(project: Project, backend: string) {
   const parent = join(stateRoot, "dependency-cache", backend, project.id);
@@ -115,7 +318,7 @@ export async function provisionWindowsDependencies(project: Project, plan: NpmDe
         PATH: [dirname(process.execPath), join(system, "System32")].join(";"), HOME: directory, USERPROFILE: directory,
         TEMP: directory, TMP: directory, NPM_CONFIG_UPDATE_NOTIFIER: "false" };
       await new Promise<void>((resolve, reject) => {
-        const child = execFile(process.execPath, [policy.windowsNpm!.script, ...npmInstallArgs, "--userconfig=" + userConfig,
+        const child = execFile(process.execPath, ["--preserve-symlinks-main", policy.windowsNpm!.script, ...npmInstallArgs, "--userconfig=" + userConfig,
           "--globalconfig=" + globalConfig, "--cache=" + join(directory, "npm-cache")],
           { cwd: directory, env: vars, windowsHide: true, maxBuffer: 128 * 1024, timeout }, (error, _, stderr) => {
             clearInterval(timer);

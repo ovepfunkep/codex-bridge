@@ -1,4 +1,5 @@
-import { inspectDirect, readLocalArtifact, releaseInterruptedProject } from "./direct-development.js";
+import { windowsJobAddonDigest } from "./supervised-process.js";
+import { inspectDirect, listLocalArtifacts, readLocalArtifact, releaseInterruptedProject } from "./direct-development.js";
 import { maxWaitMs } from "./operation-wait.js";
 import { browserSelection } from "./browser-check.js";
 import { previewProjectArchive, projectArchiveStatus, restoreProjectArchive, saveProjectArchive } from "./project-archive.js";
@@ -6,8 +7,8 @@ import { applyStructure, previewStructure, recoverStructure, structureRequest, s
 import { imageProbe } from "./image-probe.js";
 import { applyGitAction, approveGitPush, gitActionStatus, previewGitAction, resolveGitAction } from "./repository-actions.js";
 import { browserPreview } from "./browser-preview.js";
-import { cancelCheck, checkArtifacts, checkLogs, checkProfileStatus, checkResult, checkStatus, previewArtifact, runCheckProfile, runRegisteredCheck, shutdownChecks, startCheckScheduler, waitForCheck, workspaceCheckEvidence } from "./checks.js";
-import { buildArtifacts } from "./artifacts.js";
+import { activeCheckCount, cancelCheck, checkArtifacts, checkLogs, checkProfileStatus, checkResult, checkStatus, previewArtifact, runCheckProfile, runRegisteredCheck, shutdownChecks, startCheckScheduler, waitForCheck, workspaceCheckEvidence } from "./checks.js";
+import { buildArtifacts, MaintenanceError, maintenanceDigest, maintenanceRun, maintenanceStatus, maintenanceVersion, requestMaintenance } from "./artifacts.js";
 import { githubRepository, githubRuns } from "./github-actions.js";
 import { applyReleaseDispatch, previewReleaseDispatch, readReleaseDraft, releaseDispatchStatus, releaseRequest, releaseTag } from "./github-release.js";
 import { commitDetails, fetchProjectRemote, gitLog, oidPattern, projectSyncStatus } from "./git-workflow.js";
@@ -15,9 +16,12 @@ import { applyWorkspaceToProject, createProjectCommit, pushProjectOperation, rev
   inspectProjectOperation, listProjectOperations, recoverProjectOperation, materializeWorkspace, preparePatch, prepareDirectProjectPatch, prepareTextEdits, prepareWorkspaceExport, projectChecks, searchCode, workspaceDiff, workspaceInfo, saveWorkspaceExport } from "./engineering.js";
 import { compareUsage } from "./usage.js";
 import { accountLimits, listModels } from "./models.js";
+import { approveTaskInput, inputIds, preflightRequirements, privateReplayRole, removeTaskInput } from "./task-inputs.js";
+import { provisionSdk, sdkInventory } from "./dependency-cache.js";
 import { listProfiles, profileInfo, profilePolicy, profileStatus } from "./profiles.js";
 import { randomUUID, createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { McpServer, type ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -25,13 +29,14 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import manifest from "../plugins/codex-bridge/plugin.json" with { type: "json" };
 import { isCodexAvailable } from "./codex.js";
-import { BridgeError, BridgeDiagnosticError, ContentPolicyError, configuration, freedomDefaults, isArchivedPath, paths, pickProject, modelName, reasoningEffort, profileId, projectId, projects, projectFileLimit, readText, redact, relativePath, secretDiagnostics, stateRoot, taskId, taskTimeout } from "./projects.js";
+import { BridgeError, BridgeDiagnosticError, ContentPolicyError, configuration, enforceBudget, freedomDefaults, projectBudgets, resourceCeilings, transportLimits, isArchivedPath, paths, pickProject, modelName, reasoningEffort, profileId, projectId, projects, projectEngineeringEnabled, projectFileLimit, readText, redact, relativePath, sdkRecipe, secretDiagnostics, stateRoot, taskId, taskTimeout, workspaceWriteEnabled } from "./projects.js";
 import { approve, attachmentActivity, cancel, exportPatch, feedback, prepare, profileUsage, sessionUsage, shutdown, start, prepareCodexImport, activeTaskCount, hasActiveWorkspaceTask, usageSummary,
-  readTaskFile, recoverTaskCheckpoint, recoverDirectTask, taskCheckpointOmissions, taskDiff, taskResult, taskStatus, taskTimeouts, taskUsage, waitForTask, type StartRequestTrace } from "./tasks.js";
+  preflightTask, readTaskFile, recoverTaskCheckpoint, recoverDirectTask, taskCheckpointOmissions, taskDiff, taskForStartRequest, taskResult, taskStatus, taskTimeouts, taskUsage, waitForTask, type StartRequestTrace } from "./tasks.js";
 import { projectGit, projectGitDiff, projectTree, searchDocuments } from "./context.js";
 import { activeSession, attachSession, detachSession, listSessions, runtimeInfo, sessionHistory, sessionInfo, listUsageSessions, ordinarySessionUsage } from "./sessions.js";
 
 import { AccountIdentityError, inspectAccount } from "./account.js";
+import { startWindowsTaskNotifications, testWindowsNotification } from "./completion-outbox.js";
 
 delete process.env.CODEX_BRIDGE_TUNNEL_RUNTIME_KEY;
 
@@ -61,7 +66,14 @@ server.registerTool("probe_mcp_image", {
 const bridgeInfoSchema = z.object({
   bridgeVersion: z.string(),
   codexCliAvailable: z.boolean(),
+  toolSchemaSha256: z.string(),
 });
+
+function serializedContract(contract: { description: string; inputSchema: z.ZodType }) {
+  return { description: contract.description, inputSchema: z.toJSONSchema(contract.inputSchema, { io: "input", unrepresentable: "any" }) };
+}
+const contractHash = (value: object) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+let registryHash: string | undefined;
 
 contracts.set("get_bridge_info", { description: "Read the bridge version and whether the local Codex CLI responds to --version.", inputSchema: noArguments });
 server.registerTool("get_bridge_info", {
@@ -73,6 +85,7 @@ server.registerTool("get_bridge_info", {
   const info = {
     bridgeVersion: manifest.version,
     codexCliAvailable: await isCodexAvailable(),
+    toolSchemaSha256: registryHash ??= contractHash([...contracts].map(([name, contract]) => [name, serializedContract(contract)])),
   };
   return {
     content: [{ type: "text", text: JSON.stringify(info) }],
@@ -96,12 +109,18 @@ const workspace = z.strictObject({ workspaceId: taskId });
 const directRead = projectInput.extend({ workspaceId: taskId.optional() });
 const engineering = target.optional();
 const selectionFiles = z.array(relativePath).min(1);
-const workspaceScope = z.union([z.literal("project"), z.array(relativePath).min(1)]).optional();
+const workspaceScope = z.union([z.literal("project"), z.array(relativePath).min(1)])
+  .describe("Freedom Mode project selection. Use project for Git inventory or select existing directories and files. For a workspace revision, use engineering with optional files.")
+  .optional();
 const request = projectInput.extend({ executionMode: executionModeOption, files: selectionFiles.optional(), scope: workspaceScope, engineering,
   promptFile: relativePath.optional(), prompt: z.string().trim().min(1).max(128 * 1024).default("Follow the selected specification."), attachmentId: taskId.optional(), ...profileSelector, ...execution });
-const startRequest = request.partial().extend({ taskId: taskId.optional(), idempotencyKey: taskId.optional(), prompt: z.string().trim().min(1).max(128 * 1024).optional() }).refine((input) =>
-  input.taskId ? Object.keys(input).length === 1 : !!(input.projectId && (input.files || input.scope || input.engineering || input.executionMode === "direct") && (input.prompt || input.promptFile) && (!input.idempotencyKey || input.executionMode === "direct")),
-  "Supply taskId alone, or select the project, content and instructions. An idempotency key is supported for Direct Mode.");
+const preflightOptions = { inputIds: inputIds.optional(), requirements: preflightRequirements.optional() };
+const outputRoots = z.array(relativePath).min(1).max(16)
+  .describe("Isolated edit only. Literal project-relative directories within owner policy. May be new. For project engineering, existing ordinary directories selected in scope can also supply these grants.").optional();
+const startRequest = request.partial().extend({ ...preflightOptions, outputRoots, taskId: taskId.optional(), idempotencyKey: taskId.optional(), prompt: z.string().trim().min(1).max(128 * 1024).optional() }).refine((input) =>
+  input.taskId ? Object.keys(input).length === 1 : !!(input.projectId && (input.prompt || input.promptFile) &&
+    (!input.outputRoots || (input.executionMode !== "direct" && !input.attachmentId))),
+  "Supply taskId alone, or select the project and instructions.");
 const taskAction = { readOnlyHint: false, destructiveHint: false, openWorldHint: true, idempotentHint: false };
 
 function writeToolJournal(filename: string, entry: object) {
@@ -164,7 +183,8 @@ tool("get_project_context", "List files this project owner made available. Files
     const project = await pickProject(projectId, []);
     const active = (path: string) => !isArchivedPath(project, path);
     return { projectId, label: project.label, files: project.files.filter(active), readOnlyFiles: project.readOnlyFiles.filter(active),
-      readRoots: project.readRoots.filter(active), allowTasks: project.allowTasks,
+      readOnlyRoots: project.readOnlyRoots.filter(active), isolatedOutputRoots: project.isolatedOutputRoots.filter(active),
+      readRoots: project.readRoots.filter(active), allowTasks: project.allowTasks, projectEngineering: projectEngineeringEnabled(project),
       workflowBranch: project.workflow?.branch ?? null, pushConfigured: Boolean(project.workflow?.pushRemote) };
   });
 tool("read_project_files", "Read selected project-relative UTF-8 files from the owner's allowlist.", filesInput, readOnly,
@@ -223,7 +243,11 @@ tool("get_workspace_info", "Read revision, hashes, pending patches, session hand
   workspace.extend({ offset: z.number().int().min(0).default(0), limit: z.number().int().min(1).max(100).default(100) }),
   readOnly, ({ workspaceId, offset, limit }) => workspaceInfo(workspaceId, offset, limit));
 tool("get_workspace_status", "Read status and current revision of a workspace.", workspace, readOnly, ({ workspaceId }) => workspaceInfo(workspaceId));
-tool("get_workspace_diff", "Read the cumulative diff from the original snapshot.", workspace, readOnly, ({ workspaceId }) => workspaceDiff(workspaceId));
+tool("get_workspace_diff", "Page through the cumulative diff using its exact checksum.",
+  workspace.extend({offset:z.number().int().min(0).default(0),
+    limit:z.number().int().min(1).max(transportLimits.diffPageCharacters).default(transportLimits.diffPageCharacters),
+    expectedHash:z.string().regex(/^[a-f0-9]{64}$/).optional()}), readOnly,
+  ({workspaceId, offset, limit, expectedHash}) => workspaceDiff(workspaceId, offset, limit, expectedHash));
 tool("close_workspace", "Close a workspace at the stated revision and keep read-only history.",
   target, taskAction, ({ workspaceId, baseRevision }) => closeWorkspace(workspaceId, baseRevision));
 const checksum = z.string().regex(/^[a-f0-9]{64}$/);
@@ -231,14 +255,51 @@ tool("prepare_workspace_export", "Preview the diff or save it in the owner-confi
   workspace.extend({ save: z.strictObject({ revision, checksum }).optional() }), taskAction,
   ({ workspaceId, save }) => save ? saveWorkspaceExport(workspaceId, save.revision, save.checksum) : prepareWorkspaceExport(workspaceId, workspaceCheckEvidence));
 const patchDescription = { description: taskPrompt, reason: z.string().trim().min(1).max(2000) };
-tool("prepare_patch", "Prepare a hashed UTF-8 patch for an isolated workspace or a Trusted Developer project. Direct project edits require the base HEAD and exact file hashes.",
-  z.union([target.extend({ ...patchDescription,
-    changes: z.array(z.strictObject({ path: relativePath, content: z.string().max(128 * 1024).nullable() })).min(1).max(16) }),
-  projectInput.extend({ ...patchDescription, expectedHead: z.string().regex(oidPattern),
-    changes: z.array(z.strictObject({ path: relativePath, content: z.string().max(128 * 1024), expectedHash: checksum.nullable() })).min(1).max(16) })]),
-  taskAction, (input) => "workspaceId" in input
-    ? preparePatch(input.workspaceId, input.baseRevision, input)
-    : prepareDirectProjectPatch(input.projectId, input.expectedHead, input));
+const workspacePatchInput = target.extend({ ...patchDescription,
+  changes: z.array(z.strictObject({ path: relativePath, content: z.string().max(transportLimits.patchFileCharacters).nullable() })).min(1).max(16) });
+const directPatchInput = projectInput.extend({ ...patchDescription, expectedHead: z.string().regex(oidPattern),
+  changes: z.array(z.strictObject({ path: relativePath, content: z.string().max(transportLimits.patchFileCharacters), expectedHash: checksum.nullable() })).min(1).max(16) });
+
+// MCP SDK 1.32.2 publishes a root Zod union as an empty object in tools/list.
+// Keep a strict, discoverable object at the root and enforce the original
+// strict branch contracts without weakening the accepted argument set.
+function validateTargetVariant(input: { workspaceId?: string; projectId?: string }, ctx: z.RefinementCtx,
+  workspaceSchema: z.ZodType, projectSchema: z.ZodType) {
+  if ((input.workspaceId !== undefined) === (input.projectId !== undefined)) {
+    ctx.addIssue({ code: "custom", path: ["workspaceId"], message: "Supply exactly one of workspaceId or projectId." });
+    return;
+  }
+  const parsed = (input.workspaceId !== undefined ? workspaceSchema : projectSchema).safeParse(input);
+  if (!parsed.success) {
+    for (const issue of parsed.error.issues) {
+      ctx.addIssue({ code: "custom", path: issue.path, message: issue.message });
+    }
+  }
+}
+
+const patchInput = z.strictObject({
+  workspaceId: taskId.optional().describe("Workspace variant only. Required together with baseRevision; omit projectId and expectedHead."),
+  baseRevision: revision.optional().describe("Required with workspaceId. Exact snapshot revision."),
+  projectId: projectId.optional().describe("Direct project variant only. Required together with expectedHead; omit workspaceId and baseRevision."),
+  expectedHead: z.string().regex(oidPattern).optional().describe("Required with projectId. Exact Git HEAD."),
+  ...patchDescription,
+  changes: z.array(z.strictObject({
+    path: relativePath.describe("Approved project-relative path."),
+    content: z.string().max(transportLimits.patchFileCharacters).nullable().describe("New UTF-8 content. null is permitted only for workspace deletion."),
+    expectedHash: checksum.nullable().optional().describe("Required for direct project changes (null for a new file); forbidden for workspace changes."),
+  })).min(1).max(16),
+}).superRefine((input, ctx) => validateTargetVariant(input, ctx, workspacePatchInput, directPatchInput));
+tool("prepare_patch", "Prepare a hashed UTF-8 patch. Workspace variant: workspaceId, baseRevision, description, reason, changes[{path, content}] (null deletes). Direct project variant: projectId, expectedHead, description, reason, changes[{path, content, expectedHash}] (content must be a string; expectedHash is null only for new files). Do not mix variants. Existing policy and hash checks apply.",
+  patchInput, taskAction, (input) => {
+    enforceBudget(input.changes.reduce((bytes, file) => bytes + Buffer.byteLength(file.content ?? ""), 0),
+      transportLimits.patchRequestBytes, "patch_request_bytes");
+    if (input.workspaceId !== undefined) {
+      const parsed = workspacePatchInput.parse(input);
+      return preparePatch(parsed.workspaceId, parsed.baseRevision, parsed);
+    }
+    const parsed = directPatchInput.parse(input);
+    return prepareDirectProjectPatch(parsed.projectId, parsed.expectedHead, parsed);
+  });
 tool("prepare_text_edits", "Prepare exact unique replacements against a workspace file checksum. Unchanged bytes retain their format.",
   target.extend({ description: taskPrompt, reason: z.string().trim().min(1).max(2000), edits: z.array(z.strictObject({ path: relativePath,
     expectedHash: checksum, replacements: z.array(z.strictObject({ find: z.string().min(1).max(16000), replace: z.string().max(16000) })).min(1).max(16) })).min(1).max(16) }),
@@ -272,10 +333,22 @@ tool("run_project_checks", "Queue a registered recipe. Use top-level {workspaceI
   checkRequest, taskAction, (input) => input.workspaceId
     ? runRegisteredCheck({ workspaceId: input.workspaceId, revision: input.revision, checkId: input.checkId, selection: input.selection, executionMode: input.executionMode })
     : runRegisteredCheck({ projectId: input.projectId!, expectedHead: input.expectedHead!, checkId: input.checkId, selection: input.selection, executionMode: input.executionMode }));
-tool("run_check_profile", "Queue the locally registered project check profile. Every check uses pinned inputs and waits for its declared prerequisites.",
-  z.union([projectInput.extend({ profileId: projectId, expectedHead: z.string().regex(oidPattern) }),
-    workspace.extend({ profileId: projectId, revision })]), taskAction,
-  ({ profileId, ...input }) => runCheckProfile(input, profileId));
+const workspaceCheckProfileInput = workspace.extend({ profileId: projectId, revision });
+const projectCheckProfileInput = projectInput.extend({ profileId: projectId, expectedHead: z.string().regex(oidPattern) });
+const checkProfileInput = z.strictObject({
+  profileId: projectId.describe("Registered check profile ID."),
+  workspaceId: taskId.optional().describe("Workspace variant only; requires revision."),
+  revision: revision.optional().describe("Required with workspaceId; omit for project variant."),
+  projectId: projectId.optional().describe("Project variant only; requires expectedHead."),
+  expectedHead: z.string().regex(oidPattern).optional().describe("Required with projectId; omit for workspace variant."),
+}).superRefine((input, ctx) => validateTargetVariant(input, ctx, workspaceCheckProfileInput, projectCheckProfileInput));
+tool("run_check_profile", "Queue a registered check profile with {workspaceId, revision, profileId} OR {projectId, expectedHead, profileId}; do not mix variants. Every check uses pinned inputs and waits for its declared prerequisites.",
+  checkProfileInput, taskAction,
+  (input) => {
+    const { profileId, ...target } = input.workspaceId !== undefined
+      ? workspaceCheckProfileInput.parse(input) : projectCheckProfileInput.parse(input);
+    return runCheckProfile(target, profileId);
+  });
 tool("get_check_profile_status", "Read aggregate status and the individual check runs of a registered profile invocation.",
   z.strictObject({ profileRunId: taskId }), readOnly, ({ profileRunId }) => checkProfileStatus(profileRunId));
 tool("preview_project_archive", "Plan a local archive of approved tracked and untracked files. Set gitBranch to include a local archive branch.",
@@ -309,7 +382,7 @@ tool("describe_bridge_tool", "Return the registered JSON Schema and examples for
     const examples: Record<string, object[]> = {
       run_project_checks: [{ workspaceId: id, revision: 2, checkId: "typecheck" },
         { projectId: "fableshot", expectedHead: "a".repeat(40), checkId: "browser-tests" }],
-      run_check_profile: [{ workspaceId: id, revision: 2, profileId: "quick" }],
+      run_check_profile: [{ workspaceId: id, revision: 2, profileId: "quick" }, { projectId: "demo", expectedHead: "a".repeat(40), profileId: "quick" }],
       get_check_profile_status: [{ profileRunId: id }],
       preview_project_archive: [{ projectId: "demo", expectedHead: "a".repeat(40), paths: ["docs/old"], gitBranch: true }],
       get_project_archive_status: [{ archiveId: "00000000-0000-4000-8000-000000000001" }],
@@ -322,12 +395,18 @@ tool("describe_bridge_tool", "Return the registered JSON Schema and examples for
       apply_structural_operation: [{ operationId: "00000000-0000-4000-8000-000000000002", checksum: "b".repeat(64), expectedHead: "a".repeat(40) }],
       recover_structural_operation: [{ operationId: "00000000-0000-4000-8000-000000000002", checksum: "b".repeat(64), expectedHead: "a".repeat(40) }],
       prepare_patch: [{ workspaceId: id, baseRevision: 2, description: "Update documentation",
-        reason: "Correct the example", changes: [{ path: "README.md", content: "# Project\n" }] }],
+        reason: "Correct the example", changes: [{ path: "README.md", content: "# Project\n" }] },
+        { projectId: "demo", expectedHead: "a".repeat(40), description: "Update documentation",
+          reason: "Correct the example", changes: [{ path: "README.md", content: "# Project\n", expectedHash: "b".repeat(64) }] }],
       start_review: [{ projectId: "fableshot", reviewTarget: { type: "uncommitted" } }],
       wait_for_check: [{ checkRunId: id, timeoutMs: 15000 }],
+      get_sdk_inventory: [{ projectId: "fableshot", checkId: "android-debug" }],
+      preflight_task: [{ projectId: "demo", scope: ["src"], outputRoots: ["src"] },
+        { projectId: "demo", engineering: { workspaceId: id, baseRevision: 2 } }],
+      get_task_by_request: [{ idempotencyKey: id }],
     };
-    return { name, description: contract.description, inputSchema: z.toJSONSchema(contract.inputSchema, { io: "input", unrepresentable: "any" }),
-      examples: examples[name] ?? [] };
+    const schema = serializedContract(contract);
+    return { name, bridgeVersion: manifest.version, schemaSha256: contractHash(schema), ...schema, examples: examples[name] ?? [] };
   });
 const waitTimeout = z.number().int().min(0).max(maxWaitMs).default(maxWaitMs);
 const checkRunInput = z.strictObject({ checkRunId: taskId });
@@ -402,19 +481,33 @@ tool("start_review", "Run native Codex Review in a read-only Trusted Developer s
   taskAction, (input) => input.taskId ? start(input.taskId) :
     prepare(input.projectId!, [], "Review the supplied snapshot.", "review", undefined, input.profileId,
       { model: input.model, reasoningEffort: input.reasoningEffort }, "agent", undefined, input.reviewTarget!, input.timeoutSeconds, undefined, undefined, input.executionMode));
-tool("start_task", "Start a policy-authorized edit. For safe retry in Direct Mode, supply a UUID idempotencyKey and reuse it with the same arguments. If queued, retry with only taskId.",
-  startRequest, taskAction, (input, _signal, trace) => {
+tool("get_sdk_inventory", "Verify pinned SDK inputs for isolated registered checks. Missing or damaged packages require local provisioning.",
+  projectInput.extend({ checkId: projectId.optional() }), readOnly,
+  async ({ projectId, checkId }, signal) => sdkInventory(await pickProject(projectId, []), checkId, signal));
+tool("preflight_task", "Check the isolated snapshot, requested output roots and account without starting a model turn. Defaults to edit. Use kind ask for a read-only question.",
+  projectInput.extend({ files: selectionFiles.optional(), scope: workspaceScope, engineering, outputRoots, kind: z.enum(["edit","ask"]).optional(), ...profileSelector,
+    model: modelName.optional(), reasoningEffort: reasoningEffort.optional(), ...preflightOptions }), readOnly,
+  ({projectId,files,scope,engineering,profileId,model,reasoningEffort,inputIds,requirements,outputRoots,kind}, signal) =>
+    preflightTask(projectId,files ?? [],profileId,{model,reasoningEffort},inputIds ?? [],requirements ?? {files:[],tools:[]},
+      engineering && {id:engineering.workspaceId,revision:engineering.baseRevision},scope,outputRoots,kind,true,signal));
+tool("start_task", "Start a policy-authorized edit. Declare outputRoots for isolated additions. Use a UUID idempotencyKey and reuse the same arguments on retry. After reconnect, use get_task_by_request to look up that key. To start a queued request, pass only its taskId.",
+  startRequest, taskAction, (input, signal, trace) => {
     if (input.taskId) return start(input.taskId,trace);
     trace.stage = "request_validation";
-    const {idempotencyKey,...payload}=input;
+    const {idempotencyKey,inputIds,requirements,outputRoots,...payload}=input;
     if (idempotencyKey) {
       trace.key=idempotencyKey.toLowerCase();
-      trace.payloadHash=createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+      // Preserve hashes written by older Direct Mode clients.
+      trace.payloadHash = input.executionMode === "direct" && !inputIds && !requirements
+        ? contractHash(payload) : contractHash({ payload, inputIds, requirements, outputRoots });
     }
     const { projectId, files, prompt, attachmentId, profileId, model, reasoningEffort, engineering, timeoutSeconds, scope, promptFile, executionMode } = request.parse(payload);
     return prepare(projectId, files ?? [], prompt, "edit", attachmentId, profileId, { model, reasoningEffort }, "agent",
-      engineering && { id: engineering.workspaceId, revision: engineering.baseRevision }, undefined, timeoutSeconds, scope, promptFile, executionMode,trace);
+      engineering && { id: engineering.workspaceId, revision: engineering.baseRevision }, undefined, timeoutSeconds, scope, promptFile, executionMode,trace,
+      inputIds, requirements, outputRoots, signal);
   });
+tool("get_task_by_request", "Find the persisted task for a saved start_task idempotency key. This lookup never starts a model turn.",
+  z.strictObject({ idempotencyKey: taskId }), readOnly, ({ idempotencyKey }) => taskForStartRequest(idempotencyKey));
 tool("get_task_status", "Read the current state and latest observed Codex event.", lookupInput, readOnly,
   ({ taskId }) => taskStatus(taskId));
 tool("wait_for_task", "Wait up to 15 seconds for an existing task, then return its result or current status. This never starts a model turn.",
@@ -422,14 +515,14 @@ tool("wait_for_task", "Wait up to 15 seconds for an existing task, then return i
 tool("get_task_result", "Read the actual Codex response and exit outcome for a task.", lookupInput, readOnly,
   ({ taskId }) => taskResult(taskId));
 const taskPage = { offset: z.number().int().min(0).default(0),
-  limit: z.number().int().min(1).max(81920).default(81920), expectedHash: checksum.optional() };
+  limit: z.number().int().min(1).max(transportLimits.diffPageCharacters).default(transportLimits.diffPageCharacters), expectedHash: checksum.optional() };
 tool("get_diff", "Page through a saved task diff. Set path for a file diff. Use nextOffset with patchSha256 as expectedHash.",
   lookupInput.extend({ ...taskPage, path: relativePath.optional() }), readOnly,
   ({ taskId, path, offset, limit, expectedHash }) => taskDiff(taskId, path, offset, limit, expectedHash));
 tool("get_task_checkpoint_omissions", "List omitted paths and recovery diagnostics for a saved checkpoint.",
   lookupInput.extend({ offset: z.number().int().min(0).default(0), limit: z.number().int().min(1).max(100).default(50) }), readOnly,
   ({taskId, offset, limit}) => taskCheckpointOmissions(taskId, offset, limit));
-tool("read_task_file", "Read a changed file from a saved task checkpoint, using nextOffset and sha256 for additional pages.",
+tool("read_task_file", "Read changed text or base64 resource pages from a saved task checkpoint. Use nextOffset and sha256 for additional pages.",
   lookupInput.extend({ ...taskPage, path: relativePath }), readOnly,
   ({ taskId, path, offset, limit, expectedHash }) => readTaskFile(taskId, path, offset, limit, expectedHash));
 tool("send_feedback", "Continue a Codex session, or use new_session to restore an exact saved checkpoint into a new isolated checkout.",
@@ -479,20 +572,29 @@ tool("get_bridge_limits", "Inspect the effective limits, policy origin and resou
   async ({ projectId }) => {
     const project = await pickProject(projectId, []);
     const config = await configuration();
-    return { projectId, freedomMode: !!project.freedomMode, limits: [
+    const budget = projectBudgets(project);
+    return { projectId, freedomMode: !!project.freedomMode, resourceCeilings, limits: [
       { name: "textFileBytes", value: projectFileLimit(project), source: "project_policy", configurable: true, freedomDefault: freedomDefaults.fileBytes, reason: "UTF-8 validation and secret scan budget" },
-      { name: "textSnapshotBytes", value: project.freedomMode?.snapshotBytes ?? 512 * 1024, source: "project_policy", configurable: true, freedomDefault: freedomDefaults.snapshotBytes, reason: "SQLite and process memory budget" },
+      { name: "textSnapshotBytes", value: budget.snapshotBytes, source: "project_policy", configurable: true, freedomDefault: freedomDefaults.snapshotBytes, reason: "SQLite and process memory budget" },
       { name: "taskSlots", value: project.freedomMode ? config.taskParallelism : 2, source: "local_policy", configurable: true, freedomDefault: 2, reason: "Host capacity. Null uses available memory without a fixed slot count." },
       { name: "taskTimeoutSeconds", value: await taskTimeouts(), source: "local_policy", configurable: true, freedomDefault: 3600, reason: "Model runtime deadline. Null disables the deadline." },
       { name: "storedTasks", value: project.freedomMode ? null : 200, source: "project_policy", configurable: true, freedomDefault: null, reason: "Local history storage" },
       { name: "storedWorkspaces", value: project.freedomMode ? null : 128, source: "project_policy", configurable: true, freedomDefault: null, reason: "Local history storage" },
       { name: "patchHistory", value: project.freedomMode ? null : 80, source: "project_policy", configurable: true, freedomDefault: null, reason: "Local history storage" },
       { name: "inlineModelContextBytes", value: 48 * 1024, source: "bridge", configurable: false, freedomDefault: 48 * 1024, reason: "Use an agent snapshot for larger source context" },
-      { name: "buildInputBytes", value: 40 * 1024 * 1024, source: "isolated_runner", configurable: false, freedomDefault: 40 * 1024 * 1024, reason: "Bounded capture and reproducibility" },
-      { name: "buildInputFiles", value: 4000, source: "isolated_runner", configurable: false, freedomDefault: 4000, reason: "Bounded capture and reproducibility" },
+      ...([
+        ["binaryFileBytes", budget.binaryFileBytes, "fileBytes"],
+        ["buildInputBytes", budget.buildBytes, "snapshotBytes"], ["buildInputFiles", budget.buildFiles, "buildFiles"],
+        ["reviewBytes", budget.reviewBytes, "snapshotBytes"], ["reviewPaths", budget.reviewPaths, null],
+        ["gitMetadataBytes", budget.gitMetadataBytes, null], ["gitOutgoingCommits", budget.outgoingCommits, "outgoingCommits"],
+        ["gitOutgoingChanges", budget.outgoingChanges, "outgoingChanges"],
+      ] as const).map(([name, value, policyKey]) => ({name, value, configurable: !!policyKey,
+        source: policyKey ? "project_policy" : "bridge", ...(policyKey && {policyKey: "freedomMode." + policyKey})})),
+      { name: "patchRequestBytes", value: transportLimits.patchRequestBytes, source: "mcp_transport", configurable: false },
+      { name: "patchFileCharacters", value: transportLimits.patchFileCharacters, source: "mcp_transport", configurable: false },
       { name: "checkParallelism", value: { docker: config.buildRunner?.dockerParallelism ?? 1, appServer: config.buildRunner?.appServerParallelism ?? 1 }, source: "local_policy", configurable: true, freedomDefault: 1, reason: "Backend isolation and host resources" },
       { name: "waitForOperationMs", value: maxWaitMs, source: "mcp_transport", configurable: false, freedomDefault: maxWaitMs, reason: "Bounded tunnel request" },
-      { name: "diffPageCharacters", value: 81920, source: "mcp_transport", configurable: false, freedomDefault: 81920, reason: "Bounded response with a checksum and continuation offset" },
+      { name: "diffPageCharacters", value: transportLimits.diffPageCharacters, source: "mcp_transport", configurable: false, freedomDefault: transportLimits.diffPageCharacters, reason: "Bounded response with a checksum and continuation offset" },
       { name: "checkTimeoutSeconds", value: project.directEngineering?.localChecks.map(check => ({ checkId: check.id, seconds: check.timeoutSeconds })) ?? [], source: "recipe_policy", configurable: true, freedomDefault: 600, reason: "Recipe deadline. Null disables the deadline." },
     ] };
   });
@@ -503,7 +605,11 @@ tool("inspect_direct_development", "Inspect the owner-approved live read scope w
     trace.stage="direct_inspection";
     return inspectDirect(project, files ?? []);
   });
-tool("read_local_experiment_artifact", "Read an owner-approved local JSON report or display a PNG overlay as a native MCP image.",
+tool("list_local_experiment_artifacts", "List owner-approved experimental artifact roots or page through a directory. Pass a directory path from the previous result to descend.",
+  projectInput.extend({path:relativePath.optional(),after:z.string().max(240).optional(),
+    limit:z.number().int().min(1).max(100).default(50)}), readOnly,
+  async ({projectId,path,after,limit})=>listLocalArtifacts(await pickProject(projectId,[]),path,after,limit));
+tool("read_local_experiment_artifact", "Read a page of an owner-approved local text report or return a PNG or JPEG as a native MCP image.",
   projectInput.extend({path:relativePath,offset:z.number().int().min(0).default(0),limit:z.number().int().min(1).max(16000).default(12000),
     expectedSha256:z.string().regex(/^[a-f0-9]{64}$/).optional()}), readOnly,
   async ({projectId,path,offset,limit,expectedSha256},_signal,trace)=>{
@@ -511,7 +617,7 @@ tool("read_local_experiment_artifact", "Read an owner-approved local JSON report
     return readLocalArtifact(await pickProject(projectId,[]),path,offset,limit,expectedSha256);
   }, ({metadata,image})=>({
     structuredContent:metadata,
-    content:image ? [{type:"image",mimeType:"image/png",data:image}] : [{type:"text",text:JSON.stringify(metadata)}],
+    content:image ? [{type:"image",mimeType:metadata.mimeType as "image/png" | "image/jpeg",data:image}] : [{type:"text",text:JSON.stringify(metadata)}],
   }));
 tool("get_project_capabilities", "Read enabled project scopes, Git configuration, check registry and pending recovery.", projectInput, readOnly,
   async ({ projectId }) => {
@@ -519,7 +625,7 @@ tool("get_project_capabilities", "Read enabled project scopes, Git configuration
     const operations = (await listProjectOperations(projectId, 40, 0)).operations.filter((item) => ["applying", "reverting", "recovery_required", "commit_index_recovery"].includes(String(item.state)));
     const active = (path: string) => !isArchivedPath(project, path);
     return { bridgeVersion: manifest.version, projectId, readRoots: project.readRoots.filter(active), readOnlyFiles: project.readOnlyFiles.filter(active),
-      freedomMode: project.freedomMode ?? null, workspaceWrite: project.allowTasks && !!project.directEngineering, trustedDeveloper: project.trustedDeveloper, workflowBranch: project.workflow?.branch ?? null,
+      freedomMode: project.freedomMode ?? null, workspaceWrite: workspaceWriteEnabled(project), trustedDeveloper: project.trustedDeveloper, workflowBranch: project.workflow?.branch ?? null,
       commitConfigured: !!project.workflow, pushConfigured: !!project.workflow?.pushRemote,
       pushRequiresExplicitInstruction: true, ci: githubRepository(project) ? "github_read_by_sha_and_external_connector" : "not_configured", codexCliAvailable: await isCodexAvailable(),
       taskTimeoutSeconds: await taskTimeouts(), waitMaxMs: 15000,
@@ -541,7 +647,7 @@ tool("fetch_project_remote", "Fetch only the configured branch into its pinned l
   async ({ projectId, expectedHead }) => fetchProjectRemote(await pickProject(projectId, [], true), expectedHead));
 const gitActionInput = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("pull"), expectedHead: head, expectedTrackingHead: head }),
-  z.strictObject({ kind: z.literal("commit"), expectedHead: head, paths: z.array(relativePath).min(1).max(1000), message: taskPrompt.max(500),
+  z.strictObject({ kind: z.literal("commit"), expectedHead: head, paths: z.array(relativePath).min(1).max(transportLimits.gitSelectionPaths), message: taskPrompt.max(500),
     operationIds: z.array(taskId).max(40).optional() }),
   z.strictObject({ kind: z.literal("push"), expectedHead: head }),
 ]);
@@ -551,7 +657,7 @@ tool("apply_git_action", "Perform an exact unexpired Git preview. Push through T
   z.strictObject({ actionId: taskId, checksum, confirmPush: z.literal(true).optional() }), { ...taskAction, destructiveHint: true },
   ({ actionId, checksum, confirmPush }) => applyGitAction(actionId, checksum, confirmPush));
 tool("get_git_action", "Read the state and recorded result of a Git action.",
-  z.strictObject({ actionId: taskId, offset: z.number().int().min(0).max(1000).default(0), limit: z.number().int().min(1).max(150).default(150) }),
+  z.strictObject({ actionId: taskId, offset: z.number().int().min(0).default(0), limit: z.number().int().min(1).max(150).default(150) }),
   readOnly, ({ actionId, offset, limit }) => gitActionStatus(actionId, offset, limit));
 tool("list_project_ci_runs", "Read public GitHub Actions runs from the pinned repository by exact commit SHA. Includes push and dispatch events.",
   projectInput.extend({ commitId: head, page: z.number().int().min(1).max(50).default(1) }), readOnly,
@@ -579,6 +685,30 @@ tool("get_commit_info", "Read metadata for a commit reachable from the current b
 tool("list_build_artifacts", "List metadata of explicitly named local outputs or copy a matching artifact into the owner export directory.",
   projectInput.extend({ checkRunId: taskId.optional(), copy: z.strictObject({ path: relativePath, checksum }).optional() }), taskAction,
   ({ projectId, checkRunId, copy }) => checkRunId ? checkArtifacts(projectId, checkRunId, copy) : buildArtifacts(projectId, copy));
+
+if (process.platform === "win32") {
+  const inbox = join(homedir(), ".codex-bridge-maintenance");
+  async function maintenanceTool<T>(action: () => Promise<T>) {
+    try { return await action(); }
+    catch (error) {
+      if (error instanceof BridgeError) throw error;
+      throw new BridgeError(error instanceof MaintenanceError ? error.message : "Local maintenance evidence is unavailable or invalid.");
+    }
+  }
+  tool("request_bridge_maintenance", "Queue the exact owner-approved registered Bridge upgrade for the local owner executor.",
+    z.strictObject({ buildRunId: z.string().regex(maintenanceRun), receiptSha256: z.string().regex(maintenanceDigest),
+      bridgeVersion: z.string().regex(maintenanceVersion) }),
+    { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: true },
+    input => maintenanceTool(async () => {
+      const project = await pickProject("codex-bridge", []);
+      if (!project.allowTasks || !project.buildRunner || !project.directEngineering) throw new BridgeError("Registered Bridge maintenance checks are unavailable.");
+      return requestMaintenance({ inbox, state: stateRoot, installed: import.meta.dirname,
+        project: { root: project.root, checks: project.directEngineering.localChecks } }, input);
+    }));
+  tool("get_bridge_maintenance_status", "Read the local maintenance queue and owner outcome by request ID.",
+    z.strictObject({ requestId: z.string().regex(maintenanceDigest) }), readOnly,
+    ({ requestId }) => maintenanceTool(() => maintenanceStatus(inbox, requestId)));
+}
 tool("list_sessions", "List owner-shared saved Codex sessions with an exact approved project directory.",
   sessionProject, readOnly, ({ projectId, profileId }) => listSessions(projectId, profileId));
 tool("get_session_info", "Read saved session metadata without loading a turn or exposing transcripts or paths.",
@@ -636,7 +766,57 @@ tool("get_usage_summary", "Aggregate bounded completed Bridge work by UTC day, p
   profileInput.extend({ days: z.number().int().min(1).max(90).default(14) }), readOnly,
   ({ profileId, days }) => usageSummary(profileId, days));
 
-if (process.argv[2] === "release-interrupted-direct-project") {
+if (process.argv[2] === "maintenance-probe" && process.argv.length === 3) {
+  console.log(JSON.stringify({ bridgeVersion: manifest.version, addonSha256: windowsJobAddonDigest() || null }));
+} else if (process.argv[2] === "monitor-quota") {
+  // Local owner-only invocation by Codex Monitor. Do not start the MCP scheduler.
+  try {
+    if (process.argv.length !== 4) throw new BridgeError("Use monitor-quota <profile>.");
+    const id = profileId.parse(process.argv[3]);
+    const result = await accountLimits(id);
+    if (result.status !== "reported" || result.identityVerified !== true || result.profileId !== id) {
+      console.log(JSON.stringify({ profileId: id, status: "unavailable" }));
+    } else {
+      console.log(JSON.stringify({
+        profileId: id, identityVerified: true, status: result.status, source: result.source,
+        bridgeCache: result.bridgeCache, observedAt: result.observedAt, buckets: result.buckets,
+      }));
+    }
+  } catch {
+    console.log(JSON.stringify({ status: "unavailable" }));
+    process.exitCode = 1;
+  }
+} else if (process.argv[2] === "test-windows-notification") {
+  if (!process.stdin.isTTY || process.argv.length !== 4 || !(await testWindowsNotification(process.argv[3]))) {
+    process.stderr.write("Sound test unavailable. Use an interactive Windows terminal and choose success, failure, quota or intervention.\n");
+    process.exitCode = 1;
+  } else console.log("Windows sound requested.");
+} else if (process.argv[2] === "provision-sdk") {
+  try {
+    if (!process.stdin.isTTY || process.argv.length !== 4) throw new BridgeError("Use provision-sdk <recipe-id> in the local owner terminal.");
+    console.log(JSON.stringify(await provisionSdk(sdkRecipe.parse(process.argv[3]))));
+  } catch (error) {
+    process.stderr.write((error instanceof BridgeError ? error.message : "SDK provisioning failed. Check the recipe ID, official source and local network access.") + "\n");
+    process.exitCode = 1;
+  }
+} else if (["approve-task-input", "remove-task-input"].includes(process.argv[2])) {
+  const privateApproval = process.argv[2] === "approve-task-input" && process.argv.length > 5;
+  try {
+    if (!process.stdin.isTTY) throw new BridgeError("Use the local owner terminal.");
+    if (privateApproval && (process.argv[5] !== "--private-replay-role" || process.argv.length !== 7))
+      throw new BridgeError("Invalid input approval options.");
+    if (process.argv[2] === "approve-task-input")
+      console.log(JSON.stringify(await approveTaskInput(projectId.parse(process.argv[3]), process.argv[4],
+        privateApproval ? privateReplayRole.parse(process.argv[6]) : undefined)));
+    else {
+      await removeTaskInput(taskId.parse(process.argv[3]));
+      console.log("Input approval removed.");
+    }
+  } catch (error) {
+    process.stderr.write((!privateApproval && error instanceof BridgeError ? redact(error.message) : "Input approval could not be changed.") + "\n");
+    process.exitCode = 1;
+  }
+} else if (process.argv[2] === "release-interrupted-direct-project") {
   try {
     if (!process.stdin.isTTY || process.argv[4] !== "--confirmed-workers-stopped")
       throw new BridgeError("Use a local terminal and confirm that all workers from this task have stopped.");
@@ -681,7 +861,8 @@ if (process.argv[2] === "release-interrupted-direct-project") {
     process.exitCode = 1;
   }
 } else if (process.argv[2] === "active-tasks") {
-  console.log(activeTaskCount());
+  // The existing tunnel launcher expects one count before recycling its worker.
+  console.log(activeTaskCount() + activeCheckCount());
 } else if (["approve", "export-patch", "approve-patch", "export-workspace", "materialize-workspace"].includes(process.argv[2])) {
   try {
     const id = taskId.parse(process.argv[3]);
@@ -703,11 +884,13 @@ if (process.argv[2] === "release-interrupted-direct-project") {
 } else {
   await server.connect(new StdioServerTransport());
   startCheckScheduler();
+  const stopNotifications = startWindowsTaskNotifications(stateRoot, async () => (await configuration()).projects.map(project => project.id));
   let stopping = false;
   async function stop() {
     if (stopping) return;
     stopping = true;
     await Promise.all([shutdown(), shutdownChecks()]);
+    stopNotifications();
     await server.close();
     process.stdin.pause();
   }

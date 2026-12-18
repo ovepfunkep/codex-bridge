@@ -3,8 +3,8 @@ import { constants, type Stats } from "node:fs";
 import { lstat, open, opendir, realpath } from "node:fs/promises";
 import { delimiter, join, normalize, relative, isAbsolute, parse } from "node:path";
 import { BridgeError, BridgeDiagnosticError, allowsFile, allowsTaskDirectory, checkedRoot, configuration, projectFileLimit,
-  readText, redact, requireSafeText, safePath, samePath, stateRoot, ContentPolicyError, isArchivedPath, type Project } from "./projects.js";
-import { binaryAllowed, readExactFile, sha, validateFreedomMedia } from "./structural-files.js";
+  readText, redact, requireSafeText, safePath, samePath, stateRoot, ContentPolicyError, isArchivedPath, isProjectReadOnlyRoot, type Project } from "./projects.js";
+import { binaryAllowed, readExactFile, readPhysicalFile, sha, validateFreedomMedia } from "./structural-files.js";
 import { windows, type Outcome } from "./codex.js";
 import { gitCommand, requireGitWrite } from "./git-workflow.js";
 import { canReserve, database, transaction, writeProjectFiles } from "./engineering.js";
@@ -23,11 +23,12 @@ const protectedName = /(?:^|\/)(?:\.git|\.github|\.ssh|\.aws|\.codex|\.azure|\.g
 const privateScope = /(?:^|\/)(?:private|personal(?:-data)?|diary|keystores?|signing|training-data|(?:signing|keystore|release)(?:[-.][^/]*)?\.properties)(?:\/|$)/i;
 const unsafeLiveName = /(?:^|\/)(?:\.{1,2}|[.]?| +[^/]*|[^/]*[. ]|(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.[^/]*)?)(?:\/|$)|[\\:<>"|?*~\x00-\x1f\x7f]/i;
 const readOnlyLive = (project: Project, path: string) =>
+  isProjectReadOnlyRoot(project,path) ||
   [...project.readOnlyFiles,...project.directDevelopment!.readOnlyPaths].some(root => inPath(path,root));
 
 function liveName(project: Project, path: string) {
   return path.length <= 240 && path === path.normalize("NFC") && !unsafeLiveName.test(path) && !hasWindowsPattern(path) &&
-    !protectedName.test(path) && !privateScope.test(path) && !isArchivedPath(project,path) && !excluded(project,path);
+    !protectedName.test(path) && !privateScope.test(path) && !isArchivedPath(project,path) && (!project.directDevelopment || !excluded(project,path));
 }
 const isCredentialFinding = (error: unknown) => error instanceof ContentPolicyError &&
   ["secret_detected","secret_review_required"].includes(error.diagnostic.code);
@@ -62,7 +63,8 @@ const policyHash = (project: Project) => {
   const {excludedPaths, readOnlyPaths, ...policy} = project.directDevelopment!;
   return checksum(JSON.stringify([normalize(project.root).toLowerCase(), {...policy,
     ...(excludedPaths.length ? {excludedPaths} : {}), ...(readOnlyPaths.length ? {readOnlyPaths} : {})},
-    project.directEngineering?.allowCreate, project.directEngineering?.allowDelete, project.workflow?.branch]));
+    project.directEngineering?.allowCreate, project.directEngineering?.allowDelete, project.workflow?.branch,
+    ...(project.readOnlyRoots.length ? [project.readOnlyRoots] : [])]));
 };
 
 export function directPermissionRequired(project: Project, kind: "ask" | "edit" | "review") {
@@ -233,10 +235,29 @@ async function externalRuntime(path: string) {
   return root;
 }
 
+// A read-only child of a writable directory does not prevent renaming the parent on Windows.
+// Keep the full ancestor chain read-only and grant write access only to disjoint siblings.
+async function directWriteGrants(project: Project, roots: string[], blocked: string[]) {
+  const read: string[] = [], write: string[] = [];
+  async function visit(path: string) {
+    const target = join(project.root,path);
+    if (!liveName(project,path) || blocked.some(entry => samePath(entry,target))) return;
+    if (isProjectReadOnlyRoot(project,path)) { read.push(target); return; }
+    if (!project.readOnlyRoots.some(root => within(root,path))) { write.push(target); return; }
+    read.push(target);
+    for await (const entry of await opendir(await checkedRoot(target))) {
+      if (entry.isFile() || entry.isDirectory()) await visit(path + "/" + entry.name);
+    }
+  }
+  for (const root of roots) await visit(root);
+  return {read,write};
+}
+
 export async function directGrants(project: Project, selected: string[], kind: "ask" | "edit" | "review"): Promise<Grants> {
   directPermissionRequired(project, kind);
   const policy = project.directDevelopment!;
   const write = kind === "edit" ? policy.writeRoots : [];
+  if (write.some(root => isProjectReadOnlyRoot(project,root))) throw new BridgeError("Direct write root is read-only.");
   if (write.some(root => policy.readRoots.some(read => root.toLowerCase() === read.toLowerCase() || within(root,read) || within(read,root))))
     throw new BridgeError("Live read and write directory grants must be disjoint.");
   if (new Set(selected.map(path => path.toLowerCase())).size !== selected.length)
@@ -258,8 +279,12 @@ export async function directGrants(project: Project, selected: string[], kind: "
     const rel = relative(join(project.root, root), path);
     return rel && !isAbsolute(rel) && rel !== ".." && !rel.startsWith("..\\");
   }));
-  if (!read.length && !write.length) throw new BridgeError("No permitted live files.");
-  return {read: [...new Set([...read,...tree.readOnly])], write: write.map(path => join(project.root,path)), deny: tree.deny, path: tools.length ? tools.join(delimiter) : undefined};
+  const liveWrite = await directWriteGrants(project,write,[...tree.deny,...tree.readOnly]);
+  if (kind === "edit" && !liveWrite.write.length) throw new BridgeError("No writable Direct Mode paths remain beside protected project roots.");
+  const readable = [...new Set([...read,...tree.readOnly,...liveWrite.read])];
+  const readOnly = readable.filter(path => !liveWrite.write.some(target => samePath(target,path)));
+  if (!readOnly.length && !liveWrite.write.length) throw new BridgeError("No permitted live files.");
+  return {read: readOnly, write: liveWrite.write, deny: tree.deny, path: tools.length ? tools.join(delimiter) : undefined};
 }
 
 async function gitIdentity(project: Project): Promise<Identity> {
@@ -433,43 +458,77 @@ export async function inspectDirect(project: Project, files: string[]) {
       executableDirectories: policy?.executableDirectories ?? [], network: false, approvals: "never" }, files: results };
 }
 
-export async function readLocalArtifact(project: Project, path: string, offset: number, limit: number, expectedSha256?: string) {
-  const policy = project.directDevelopment;
-  const extension = /\.(json|png)$/i.exec(path)?.[1]?.toLowerCase();
-  const root = policy && [...policy.readRoots,...policy.writeRoots].find(root => within(path,root));
-  if (!policy?.readOnly || !root || !extension || !project.mcpArtifactFiles.includes(path) ||
-      !allowsTaskDirectory(project,root) || !liveName(project,root) || !liveName(project,path))
-    throw new BridgeDiagnosticError("ARTIFACT_ACCESS_DENIED","artifact_policy","This file is outside the owner-approved MCP artifact policy.");
-
-  const parts=path.split("/");
-  for (let length=root.split("/").length;length<parts.length;length++) {
-    const folder=join(project.root,...parts.slice(0,length));
-    if (!(await lstat(folder)).isDirectory() || !samePath(await realpath(folder),folder))
-      throw new BridgeError("Linked artifact directories are unavailable.");
+const artifactTypes = new Map([
+  ["json","application/json"], ["jsonl","application/x-ndjson"], ["ndjson","application/x-ndjson"],
+  ["md","text/markdown"], ["markdown","text/markdown"], ["txt","text/plain"], ["log","text/plain"],
+  ["csv","text/csv"], ["html","text/html"], ["htm","text/html"],
+  ["png","image/png"], ["jpg","image/jpeg"], ["jpeg","image/jpeg"],
+]);
+const artifactType = (path: string) => artifactTypes.get(path.split(".").at(-1)?.toLowerCase() ?? "");
+const protectedArtifact = /(?:^|\/)(?:[^/]*(?:password|credential|private[-_]?key|access[-_]?token|refresh[-_]?token|api[-_]?key)[^/]*|(?:token|cookies?|accounts?|keychain|shadow|passwd|firebase-adminsdk|google-services|service[-_]?account)(?:[._-][^/]*)?)(?:\/|$)/i;
+const validArtifactName = (project: Project, path: string) => liveName(project,path) && !protectedArtifact.test(path) && redact(path) === path;
+function artifactDenied() {
+  return new BridgeDiagnosticError("ARTIFACT_ACCESS_DENIED","artifact_policy","This path is outside the owner-approved MCP artifact policy.");
+}
+async function artifactDirectory(project: Project, path: string) {
+  let directory = await checkedRoot(project.root);
+  for (const component of path.split("/")) {
+    directory=join(directory,component);
+    const stat=await lstat(directory);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || !samePath(await realpath(directory),directory)) throw artifactDenied();
   }
-  const target=join(project.root,path);
-  const before=await lstat(target);
-  const budget=4*1024*1024;
-  if (!before.isFile() || before.nlink!==1 || before.size>budget)
-    throw new BridgeError("The artifact must be a regular, unlinked file of at most 4 MiB.");
-  const handle=await openLiveFile(target,before);
-  const buffer=Buffer.alloc(before.size+1);
-  try {
-    let length=0;
-    while(length<buffer.length) {
-      const {bytesRead}=await handle.read(buffer,length,buffer.length-length,length);
-      if (!bytesRead) break;
-      length+=bytesRead;
-    }
-    const after=await lstat(target);
-    if (length!==before.size || after.ino!==before.ino || after.dev!==before.dev || after.nlink!==1 ||
-        after.size!==before.size || after.mtimeMs!==before.mtimeMs || !samePath(await realpath(target),target))
-      throw new BridgeError("The artifact changed during reading.");
-  } finally { await handle.close(); }
-  const data=buffer.subarray(0,before.size), sha256=sha(data);
+  return directory;
+}
+
+export async function listLocalArtifacts(project: Project, path: string | undefined, after: string | undefined, limit: number) {
+  const roots=project.mcpArtifactRoots.filter(root=>validArtifactName(project,root)).sort();
+  if (!path) return {projectId:project.id,roots,entries:[],nextAfter:null};
+  if (!validArtifactName(project,path) || !roots.some(root=>inPath(path,root))) throw artifactDenied();
+  const directory=await artifactDirectory(project,path);
+  const entries: {name:string;path:string;kind:"directory"|"file";bytes?:number;mimeType?:string}[]=[];
+  for await (const entry of await opendir(directory)) {
+    if (after!==undefined && entry.name<=after) continue;
+    const relative=path+"/"+entry.name;
+    if (!validArtifactName(project,relative)) continue;
+    const mimeType=artifactType(relative);
+    if (!entry.isDirectory() && (!entry.isFile() || !mimeType)) continue;
+    const target=join(directory,entry.name);
+    const info=await lstat(target);
+    if (info.isSymbolicLink() || !samePath(await realpath(target),target)) continue;
+    if (info.isDirectory()) entries.push({name:entry.name,path:relative,kind:"directory"});
+    else if (info.isFile() && info.nlink===1 && mimeType)
+      entries.push({name:entry.name,path:relative,kind:"file",bytes:info.size,mimeType});
+    entries.sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0);
+    if (entries.length>limit+1) entries.pop();
+  }
+  await artifactDirectory(project,path);
+  const hasMore=entries.length>limit;
+  if (hasMore) entries.pop();
+  return {projectId:project.id,path,roots,entries,nextAfter:hasMore?entries.at(-1)!.name:null};
+}
+
+export async function readLocalArtifact(project: Project, path: string, offset: number, limit: number, expectedSha256?: string) {
+  const policy=project.directDevelopment;
+  const mimeType=artifactType(path);
+  const root=project.mcpArtifactRoots.find(root=>within(path,root) && validArtifactName(project,root));
+  const legacy=policy?.readOnly && project.mcpArtifactFiles.includes(path) &&
+    (mimeType==="application/json" || mimeType==="image/png") &&
+    [...policy.readRoots,...policy.writeRoots].some(root=>within(path,root) && allowsTaskDirectory(project,root) && liveName(project,root));
+  if (!mimeType || !validArtifactName(project,path) || !(root || legacy)) throw artifactDenied();
+  const parent=path.split("/").slice(0,-1).join("/");
+  await artifactDirectory(project,parent);
+  if (offset>0 && !expectedSha256) throw new BridgeError("Pass expectedSha256 when requesting additional pages.");
+  const budget=mimeType.startsWith("image/") ? 4*1024*1024 : root ? 32*1024*1024 : 4*1024*1024;
+  const data=await readPhysicalFile(join(project.root,path),budget,path);
+  await artifactDirectory(project,parent);
+  const sha256=sha(data);
   if (expectedSha256 && expectedSha256!==sha256) throw new BridgeError("The artifact changed. Request its first page again.");
   const metadata={projectId:project.id,path,sha256,bytes:data.length};
-  if (extension==="png") {
+  if (mimeType==="image/jpeg") {
+    if (offset!==0) throw new BridgeError("Images are returned in a single image block.");
+    return {metadata:{...metadata,mimeType},image:jpegWithoutMetadata(data).toString("base64")};
+  }
+  if (mimeType==="image/png") {
     if (offset!==0) throw new BridgeError("PNG artifacts are returned in a single image block.");
     if (data.length<33 || data.subarray(0,8).toString("hex")!=="89504e470d0a1a0a" ||
         data.readUInt32BE(8)!==13 || data.toString("ascii",12,16)!=="IHDR")
@@ -492,16 +551,64 @@ export async function readLocalArtifact(project: Project, path: string, offset: 
     if (!ended || !hasPixels) throw new BridgeError("Incomplete PNG artifact.");
     return {metadata:{...metadata,mimeType:"image/png",width,height},image:Buffer.concat(chunks).toString("base64")};
   }
-  if (offset>0 && !expectedSha256) throw new BridgeError("Pass expectedSha256 when requesting additional pages.");
   let text:string;
   try {
     text=new TextDecoder("utf-8",{fatal:true}).decode(data);
-    JSON.parse(text);
-  } catch { throw new BridgeError("Report is not valid UTF-8 JSON."); }
+    if (!root && mimeType==="application/json") JSON.parse(text);
+  } catch { throw new BridgeError("Report is not valid UTF-8 or has invalid legacy JSON."); }
   requireSafeText(text,path,budget,project);
-  if (offset>text.length || /^[\uDC00-\uDFFF]$/.test(text.charAt(offset))) throw new BridgeError("Invalid JSON page offset.");
+  if (root && mimeType==="application/x-ndjson") requireSafeText(text,path+".json",budget);
+  if (root && mimeType!=="application/json" && mimeType!=="application/x-ndjson" && redact(text)!==text)
+    throw new BridgeDiagnosticError("ARTIFACT_CONTENT_PROTECTED","artifact_policy","This report contains protected credential-like data.");
+  if (root && mimeType==="text/csv" && /(?:^|[,;])\s*"?[\w-]*(?:password|passwd|secret|credential|(?:api|private)[_-]?key|(?:access|refresh|auth)[_-]?token|authorization)"?\s*(?=[,;]|$)/i.test(text.split(/\r?\n/,1)[0]))
+    throw new BridgeDiagnosticError("ARTIFACT_CONTENT_PROTECTED","artifact_policy","This CSV has a protected credential column.");
+  if (offset>text.length || /^[\uDC00-\uDFFF]$/.test(text.charAt(offset))) throw new BridgeError("Invalid text page offset.");
   let end=Math.min(offset+limit,text.length);
   if (/^[\uDC00-\uDFFF]$/.test(text.charAt(end))) end++;
-  return {metadata:{...metadata,mimeType:"application/json",text:text.slice(offset,end),
+  return {metadata:{...metadata,mimeType,text:text.slice(offset,end),
     offset,nextOffset:end<text.length?end:null,totalCharacters:text.length}};
+}
+
+
+// Strip APP and comment segments, including between progressive scans.
+function jpegWithoutMetadata(data: Buffer) {
+  const invalid=()=>new BridgeError("Invalid or oversized JPEG artifact.");
+  if (data.length<4 || data.readUInt16BE(0)!==0xffd8) throw invalid();
+  const chunks=[data.subarray(0,2)];
+  let pos=2, scanning=false, dimensions=false, hasScan=false;
+  while (pos<data.length) {
+    if (scanning) {
+      const start=pos;
+      while (pos<data.length) {
+        const marker=data.indexOf(255,pos);
+        if (marker<0) throw invalid();
+        pos=marker;
+        while (data[pos]===255) pos++;
+        if (data[pos]===0 || (data[pos]>=0xd0 && data[pos]<=0xd7)) { pos++; continue; }
+        pos=marker;
+        break;
+      }
+      chunks.push(data.subarray(start,pos));
+      scanning=false;
+    }
+    const start=pos;
+    if (data[pos]!==255) throw invalid();
+    while (data[pos]===255) pos++;
+    const type=data[pos++];
+    if (type===0xd9 && pos===data.length && dimensions && hasScan)
+      return Buffer.concat([...chunks,data.subarray(start,pos)]);
+    if (!type || pos+2>data.length || !((type>=0xe0 && type<=0xef) || [0xfe,0xc0,0xc1,0xc2,0xc4,0xda,0xdb,0xdd].includes(type))) throw invalid();
+    const length=data.readUInt16BE(pos);
+    if (length<2 || pos+length>data.length) throw invalid();
+    if ([0xc0,0xc1,0xc2].includes(type)) {
+      if (dimensions || length<8 || data[pos+2]!==8) throw invalid();
+      const height=data.readUInt16BE(pos+3), width=data.readUInt16BE(pos+5);
+      if (!width || !height || width>4096 || height>4096) throw invalid();
+      dimensions=true;
+    }
+    pos+=length;
+    if (!(type>=0xe0 && type<=0xef) && type!==0xfe) chunks.push(data.subarray(start,pos));
+    if (type===0xda) scanning=hasScan=true;
+  }
+  throw invalid();
 }

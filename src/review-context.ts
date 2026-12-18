@@ -1,16 +1,14 @@
 import { createHash } from "node:crypto";
 import { mkdir, rmdir, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { gitCommand, gitTarget, oidPattern } from "./git-workflow.js";
+import { decodeGitText, gitCommand, gitTarget, oidPattern, readGitBlob } from "./git-workflow.js";
 import { projectOperationReview } from "./engineering.js";
-import { allowsFile, BridgeError, ContentPolicyError, readText, requireSafeText, type Project } from "./projects.js";
+import { allowsFile, BridgeError, ContentPolicyError, enforceBudget, projectBudgets, projectFileLimit, readText, requireSafeText, type Project } from "./projects.js";
 
 export type ReviewTarget = { type: "uncommitted" } | { type: "operation"; operationId: string }
   | { type: "commit"; commit: string } | { type: "range"; from: string; to: string };
 type Files = Map<string, string>;
 type Blobs = Map<string, { mode: string; oid: string }>;
-const maxBytes = 32 * 1024 * 1024;
-const maxPaths = 12_000;
 export const gitEvidencePath = ".git/bridge-context";
 
 function parseBlobs(output: string, index: boolean): Blobs {
@@ -37,10 +35,10 @@ function allowed(project: Project, path: string) {
   try { return allowsFile(project, path); } catch { return false; }
 }
 
-function assertSize(files: Files) {
-  if (files.size > maxPaths || [...files.values()].reduce((total, text) => total + Buffer.byteLength(text), 0) > maxBytes) {
-    throw new BridgeError("Review context exceeds the safe snapshot size.");
-  }
+function assertSize(project: Project, files: Files) {
+  const budget = projectBudgets(project);
+  enforceBudget(files.size, budget.reviewPaths, "git_review_paths");
+  enforceBudget([...files.values()].reduce((total, text) => total + Buffer.byteLength(text), 0), budget.reviewBytes, "git_review_bytes");
   if (process.platform === "win32" && new Set([...files.keys()].map((path) => path.toLowerCase())).size !== files.size) {
     throw new BridgeError("Review context contains paths that alias on Windows.");
   }
@@ -73,6 +71,7 @@ export async function repositoryContext(project: Project, cwd: string, target: R
   if (!project.trustedDeveloper) throw new BridgeError("Repository context requires Trusted Developer.");
   let base: Files, staged: Files, work: Files;
   const omitted = new Set<string>();
+  const budget = projectBudgets(project);
   const selected = new Set<string>();
   const denied = new Set<string>();
   const diagnostics = new Map<string, ContentPolicyError["diagnostic"]>();
@@ -84,7 +83,7 @@ export async function repositoryContext(project: Project, cwd: string, target: R
   };
   const live = (path: string) => {
     abort.throwIfAborted();
-    return readText(project.root, path).catch((error: NodeJS.ErrnoException) => {
+    return readText(project.root, path, projectFileLimit(project)).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT" && error.code !== "ENOTDIR") denied.add(path);
       if (error instanceof ContentPolicyError && diagnostics.size < 20) diagnostics.set(path, error.diagnostic);
       return null;
@@ -92,7 +91,7 @@ export async function repositoryContext(project: Project, cwd: string, target: R
   };
   const safe = (path: string, text: string | null) => {
     if (text === null) return false;
-    try { requireSafeText(text, path, 128 * 1024, project); }
+    try { requireSafeText(text, path, projectFileLimit(project), project); }
     catch (error) {
       if (!(error instanceof ContentPolicyError)) throw error;
       denied.add(path);
@@ -135,14 +134,14 @@ export async function repositoryContext(project: Project, cwd: string, target: R
         ? [entry.slice(tab + 1)] : [];
     }));
     const livePaths = [...new Set([...index.keys(), ...untracked])];
-    if (livePaths.length + head.size > maxPaths * 2) throw new BridgeError("Review context exceeds the safe path limit.");
+    enforceBudget(livePaths.length + head.size, budget.reviewPaths * 2, "git_review_path_inventory");
     const worktree: Files = new Map();
     const cached = new Map<string, string>();
     let cachedBytes = 0;
     function cache(oid: string, text: string) {
       if (cached.has(oid)) return;
       cachedBytes += Buffer.byteLength(text);
-      if (cachedBytes > maxBytes * 2) throw new BridgeError("Git history exceeds the safe snapshot size.");
+      enforceBudget(cachedBytes, budget.reviewBytes * 2, "git_review_cached_bytes");
       cached.set(oid, text);
     }
     const liveFingerprint = createHash("sha256");
@@ -179,9 +178,13 @@ export async function repositoryContext(project: Project, cwd: string, target: R
           if (mode !== "100644" && mode !== "100755") { denied.add(path); return; }
           let text = cached.get(oid);
           if (text === undefined) {
-            const size = Number((await original(["cat-file", "-s", oid])).stdout.trim());
-            if (!Number.isSafeInteger(size) || size > 128 * 1024) { denied.add(path); return; }
-            text = (await original(["cat-file", "blob", oid])).stdout;
+            try { text = decodeGitText(await readGitBlob(project, oid, path, budget.fileBytes, abort), path); }
+            catch (error) {
+              if (!(error instanceof ContentPolicyError)) throw error;
+              denied.add(path);
+              if (diagnostics.size < 20) diagnostics.set(path, error.diagnostic);
+              return;
+            }
             if (digest(text) !== oid) { denied.add(path); return; }
             cache(oid, text);
           }
@@ -223,7 +226,7 @@ export async function repositoryContext(project: Project, cwd: string, target: R
 
   for (const path of selected) if (!allowed(project, path) || denied.has(path)) omitted.add(path);
   for (const path of denied) for (const version of [base, staged, work, ...history.map(({ files }) => files)]) version.delete(path);
-  for (const version of [base, staged, work, ...history.map(({ files }) => files)]) assertSize(version);
+  for (const version of [base, staged, work, ...history.map(({ files }) => files)]) assertSize(project, version);
   const snapshot = { ...project, root: cwd };
   const git = (args: string[]) => {
     abort.throwIfAborted();

@@ -2,10 +2,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { copyFile, lstat, open, readFile, realpath, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { canReserve, database, transaction } from "./engineering.js";
-import { checkedRemote, gitCommand, gitTarget, oidPattern, requireGitWrite } from "./git-workflow.js";
-import { allowsFile, BridgeError, ContentPolicyError, isArchivedPath, pickProject, redact, requireSafeText, safePath, samePath, type Project } from "./projects.js";
+import { checkedRemote, gitCommand, readGitBlob, gitTarget, oidPattern, requireGitWrite } from "./git-workflow.js";
+import { allowsFile, BridgeError, enforceBudget, projectBudgets, isArchivedPath, isProjectReadOnlyFile, isProjectReadOnlyRoot, pickProject, redact, safePath, samePath, type Project } from "./projects.js";
 
-import { absent, binaryAllowed, readExactFile, requireStructuralText, structuralTextAllowed } from "./structural-files.js";
+import { absent, binaryAllowed, readExactFile, requireStructuralText, structuralTextAllowed, validateFreedomMedia } from "./structural-files.js";
 import { structuralCommitReceipts } from "./structural-operations.js";
 
 export type GitAction =
@@ -63,23 +63,26 @@ async function fastForward(project: Project, from: string, to: string) {
 
 async function changedPaths(project: Project, from: string, to: string, inspectBlobs = false, reviewed?: Plan) {
   const raw = split((await gitCommand(project, ["diff", "--raw", "--no-abbrev", "-z", "--no-renames", "--no-ext-diff", from, to, "--"])).stdout);
-  if (!raw.length || raw.length % 2 !== 0 || raw.length > 2000) throw new BridgeError("Unexpected or oversized Git change list.");
+  if (!raw.length || raw.length % 2 !== 0) throw new BridgeError("Unexpected Git change list.");
+  const budget = projectBudgets(project);
+  enforceBudget(raw.length / 2, budget.outgoingChanges, "git_changed_paths");
+  const receipts = new Map(reviewed?.contents?.map(file => [file.path, file]));
   const paths: string[] = [];
   for (let i = 0; i < raw.length; i += 2) {
     const match = /^:(000000|100644|100755) (000000|100644|100755) [a-f0-9]+ ([a-f0-9]+) [AMD]$/.exec(raw[i]);
     const path = safePath(raw[i + 1]);
-    const receipt = reviewed?.contents?.find(file => file.path === path);
+    const receipt = receipts.get(path);
     const currentAllows = structuralTextAllowed(project, path, true) ||
       (receipt && (binaryAllowed(project, path, true) ||
         (project.workflowWriteFiles.includes(path) && !isArchivedPath(project, path)) ||
-        (receipt.checksum === null && !!project.directEngineering?.allowDelete && !project.readOnlyFiles.some(p => p.toLowerCase() === path.toLowerCase()))));
-    if (!match || !(inspectBlobs ? currentAllows : allowsFile(project, path, true))) throw new BridgeError("A Git change is outside the allowed regular files: " + path);
-    if (inspectBlobs && match[2] !== "000000" && !(receipt && binaryAllowed(project, path, true))) {
-      if (!oidPattern.test(match[3])) throw new BridgeError("Unexpected outgoing Git object.");
-      const { stdout } = await gitCommand(project, ["cat-file", "blob", match[3]]);
-      if (stdout.includes("\uFFFD")) throw new ContentPolicyError({ code: "invalid_utf8", rule: "git_blob_decode", path });
-      requireSafeText(stdout, path, 128 * 1024, project);
-      if (receipt?.mode && hash(stdout) !== receipt.checksum) throw new BridgeError("Outgoing bytes differ from the selected commit receipt.");
+        (receipt.checksum === null && !!project.directEngineering?.allowDelete && !isProjectReadOnlyFile(project, path))));
+    if (isProjectReadOnlyRoot(project, path) || !match || !(inspectBlobs ? currentAllows : allowsFile(project, path, true))) throw new BridgeError("A Git change is outside the allowed regular files: " + path);
+    if (inspectBlobs && match[2] !== "000000") {
+      const binary = !!receipt && binaryAllowed(project, path, true);
+      const bytes = await readGitBlob(project, match[3], path, binary ? budget.binaryFileBytes : budget.fileBytes);
+      if (binary) validateFreedomMedia(project, path, bytes);
+      else requireStructuralText(project, path, bytes);
+      if (receipt?.mode && hash(bytes) !== receipt.checksum) throw new BridgeError("Outgoing bytes differ from the selected commit receipt.");
     }
     paths.push(path);
   }
@@ -88,8 +91,10 @@ async function changedPaths(project: Project, from: string, to: string, inspectB
 }
 
 async function outgoingCommits(project: Project, base: string, head: string) {
-  const commits = (await gitCommand(project, ["rev-list", "--reverse", "--max-count=26", head, "^" + base])).stdout.trim().split(/\r?\n/);
-  if (commits.length > 25 || !commits.every(oid => oidPattern.test(oid))) throw new BridgeError("The outgoing range is too large or invalid.");
+  const budget = projectBudgets(project);
+  const commits = (await gitCommand(project, ["rev-list", "--reverse", "--max-count=" + (budget.outgoingCommits + 1), head, "^" + base])).stdout.trim().split(/\r?\n/);
+  enforceBudget(commits.length, budget.outgoingCommits, "git_outgoing_commits");
+  if (!commits.every(oid => oidPattern.test(oid))) throw new BridgeError("Invalid outgoing commit range.");
   const touched = new Set<string>();
   let previous = base, changes = 0;
   for (const commit of commits) {
@@ -100,11 +105,11 @@ async function outgoingCommits(project: Project, base: string, head: string) {
     const reviewed = candidate && samePath(candidate.root, project.root) && candidate.action.expectedHead === previous ? candidate : undefined;
     const files = await changedPaths(project, previous, commit, true, reviewed);
     if (reviewed && JSON.stringify(reviewed.paths) !== JSON.stringify(files)) throw new BridgeError("Outgoing change set differs from its commit receipt.");
-    if ((changes += files.length) > 1000) throw new BridgeError("The outgoing range exceeds the publication policy.");
+    enforceBudget(changes += files.length, budget.outgoingChanges, "git_outgoing_changes");
     for (const path of files) touched.add(path);
     previous = commit;
   }
-  if (previous !== head || touched.size > 1000) throw new BridgeError("The outgoing range exceeds the publication policy.");
+  if (previous !== head) throw new BridgeError("Outgoing range does not reach the authorized HEAD.");
   return { commits, paths: [...touched].sort() };
 }
 
@@ -117,9 +122,11 @@ async function selectedFiles(project: Project, paths: string[], head: string, op
   const changes = new Set(split((await gitCommand(project, ["status", "--porcelain=v1", "--no-renames", "--untracked-files=all", "-z"])).stdout)
     .map(entry => entry.slice(3)));
   const result: FileReceipt[] = [];
+  const budget = projectBudgets(project);
   if (new Set(paths.map(path => path.toLowerCase())).size !== paths.length) throw new BridgeError("Selected Git paths collide or repeat.");
   for (const path of paths) {
     safePath(path);
+    if (isProjectReadOnlyRoot(project,path)) throw new BridgeError("Git change targets a read-only project path: " + path);
     const mode = index.get(path) ?? "100644";
     if (!changes.has(path) || staged.has(path) || (index.has(path) && !flags.has("H " + path)) || !["100644", "100755"].includes(mode)) {
       throw new BridgeError("Select changed ordinary files with no pre-existing staged changes: " + path);
@@ -132,7 +139,7 @@ async function selectedFiles(project: Project, paths: string[], head: string, op
     if (deletion) {
       if (!index.has(path) || !project.directEngineering?.allowDelete ||
           (!ordinary && !binary && receipt?.after !== null) ||
-          project.readOnlyFiles.some(p => p.toLowerCase() === path.toLowerCase())) {
+          isProjectReadOnlyFile(project, path)) {
         throw new BridgeError("Deletion is outside project policy or lacks a structural receipt: " + path);
       }
       if (receipt?.after !== null) {
@@ -145,8 +152,9 @@ async function selectedFiles(project: Project, paths: string[], head: string, op
     if ((!ordinary && !binary && !workflow) || (!index.has(path) && !project.directEngineering?.allowCreate)) {
       throw new BridgeError("Git change is outside the current file policy: " + path);
     }
-    const data = await readExactFile(project.root, path, binary ? 4 * 1024 * 1024 : 128 * 1024);
-    if (!binary) requireStructuralText(project, path, data);
+    const data = await readExactFile(project.root, path, binary ? budget.binaryFileBytes : budget.fileBytes);
+    if (binary) validateFreedomMedia(project, path, data);
+    else requireStructuralText(project, path, data);
     const checksum = hash(data);
     if ((operationIds && receipt && receipt.after !== checksum) || (workflow && receipt?.after !== checksum)) {
       throw new BridgeError("Working bytes differ from the structural receipt: " + path);
@@ -245,7 +253,9 @@ async function commitSelected(project: Project, plan: Plan, metadata: string, id
         update.push("0 " + "0".repeat(expectedHead.length) + "\t" + file.path + "\0");
         continue;
       }
-      const bytes = await readExactFile(project.root, file.path, 4 * 1024 * 1024);
+      const budget = projectBudgets(project);
+      const limit = binaryAllowed(project, file.path, true) ? budget.binaryFileBytes : budget.fileBytes;
+      const bytes = await readExactFile(project.root, file.path, limit);
       if (hash(bytes) !== file.checksum) throw new BridgeError("Selected bytes changed during staging: " + file.path);
       const oid = (await gitCommand(project, ["hash-object", "-w", "--stdin"], { input: bytes })).stdout.trim();
       const expectedOid = createHash(expectedHead.length === 64 ? "sha256" : "sha1")
@@ -349,7 +359,8 @@ export async function resolveGitAction(id: string, observedHead: string) {
   if (lock) throw new BridgeError("The Git index lock must be inspected locally before recording recovery.");
   const published = plan.action.kind === "push"
     ? await remoteHead(project, await checkedRemote(project), plan.branch) : undefined;
-  complete(id, "reviewed", { observedHead, remoteHead: published, authorization: "owner_local_recovery" });
+  const recoveryAuditSource = "owner_local_recovery";
+  complete(id, "reviewed", { observedHead, remoteHead: published, authorization: recoveryAuditSource });
   return { actionId: id, status: "reviewed", observedHead, remoteHead: published };
 }
 
